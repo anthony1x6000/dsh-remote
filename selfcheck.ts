@@ -729,6 +729,19 @@ plugin.internals.startForwarders = async () => ({
 })
 plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
 plugin.internals.probeUrl = async (candidate) => candidate.url === 'https://virt.tail316328.ts.net:3080'
+// A front door that already answers over HTTPS needs no second one: opening
+// our own HTTPS port next to it would publish the same GUI twice, and once
+// behind a certificate the browser complains about.
+let secondTlsAsked = false
+let secondCertificateAsked = false
+plugin.internals.startTlsServers = async () => {
+  secondTlsAsked = true
+  return { bound: [], failures: [], close() {} }
+}
+plugin.internals.ensureCertificate = () => {
+  secondCertificateAsked = true
+  return { cert: 'CERT', key: 'KEY', source: 'self-signed', certFile: '/tmp/c.pem', keyFile: '/tmp/k.pem' }
+}
 const servedUrls: string[] = []
 const servedRuns: ((ctx: unknown) => void)[] = []
 const servedConfig = {
@@ -749,6 +762,8 @@ try {
   console.log = savedServedLog
 }
 assert.deepStrictEqual(servedUrls, ['dsh-remote: open: https://virt.tail316328.ts.net:3080?token=t'], 'a port lost to another process yields the live HTTPS URL, never the dead plain one')
+assert.strictEqual(secondTlsAsked, false, 'a port already served over HTTPS opens no second HTTPS listener')
+assert.strictEqual(secondCertificateAsked, false, 'and does no certificate work for one')
 
 // DSH_REMOTE_TLS=off leaves the deployment exactly as it was before this
 // feature: one plain listener, no certificate work at all.
