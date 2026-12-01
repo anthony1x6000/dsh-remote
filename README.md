@@ -28,12 +28,14 @@ Bring Tailscale up **before** starting the server: the plugin samples the interf
 dsh web
 ```
 
-DSH still binds its loopback listener, and the bundle prints a tokenized tailnet URL for each Tailscale address:
+DSH still binds its loopback listener, and the bundle prints a tokenized tailnet URL for each Tailscale address, plus the HTTPS URL that gives browsers a secure context:
 
 ```
 dsh web: http://127.0.0.1:3080?token=...
 dsh-remote: http://100.x.y.z:3080?token=...
 dsh-remote: http://machine.tail-scale.ts.net:3080?token=...
+dsh-remote: https://100.x.y.z:8443?token=...
+dsh-remote: https://machine.tail-scale.ts.net:8443?token=...
 ```
 
 The MagicDNS name line appears when `tailscale status` names this machine: browsers reach it by that name, so the name is both printed and added to the fence authorities next to the addresses.
@@ -49,6 +51,43 @@ Three obligations follow from that:
 - **Fence authorities** — the `/api` Host fence accepts the webserver's own bind address only, so each forwarded address is added to Connection's `trustedHosts`. Without it every tailnet API call would answer 403.
 - **Plugin fences** — a host plugin that keeps its own loopback fence cannot see Connection's `trustedHosts`, and the [dsh-notion](https://github.com/anthony1x6000/dsh-notion-connector) connector is one: its settings API trusts the browser's exact `host:port`. When that connector is installed in the active profile, dsh-remote adds the forwarded authorities to `allowedHosts` in `~/.dsh/notion.json` at boot, so its settings page also works from the tailnet URL. Only the allowlist is touched — the token and workspace fields survive — and nothing is written when the connector is absent.
 - **Operator transport** — DSH keeps its settings and credential surfaces loopback-only: a page off loopback marks itself non-privileged, creates the settings mirror in memory mode, and never touches the Host document. A tailnet browser would therefore see read-only models and disabled API-key forms. The bundle injects the same transport global the desktop shell uses (`__DSH_TRANSPORT__ = { ownsHost: true }`), which restores host-persisted settings and credential writes.
+
+## HTTPS for secure-context features
+
+Browsers only hand out secure-context APIs — microphone and camera capture,
+service workers, clipboard writes — to `https:` origins (and `localhost`). A
+plain-HTTP tailnet page loads the GUI fine but leaves `navigator.mediaDevices`
+undefined, so features such as the
+[dsh-voice-parakeet](https://github.com/anthony1x6000/dsh-voice-parakeet)
+dictation button cannot record.
+
+The bundle therefore serves the same listener over TLS on
+`DSH_REMOTE_HTTPS_PORT` (default `8443`) next to the plain forwarder. It
+terminates TLS and relays the decrypted stream to DSH's loopback listener, so
+HTTP and WebSocket upgrades behave exactly as they do locally, and both the
+plain and the HTTPS port are added to the plugin fences.
+
+The certificate is chosen in this order:
+
+1. `DSH_REMOTE_TLS_CERT` + `DSH_REMOTE_TLS_KEY` — files you supply.
+2. `tailscale cert <fqdn>` — the tailnet's own trusted certificate. This needs
+   the CLI to reach the local API: run as root, or grant your user operator
+   rights once with `sudo tailscale set --operator=$USER`. The certificate is
+   requested at boot and reused until it is 30 days from expiry.
+3. A self-signed certificate, generated once with `openssl` into
+   `~/.dsh/dsh-remote/tls/` (private key mode `0600`). Nothing needs
+   privileges; each browser shows a one-time warning, and after accepting it
+   the page is a normal secure context.
+
+Set `DSH_REMOTE_TLS=off` to serve plain HTTP only, or
+`DSH_REMOTE_HTTPS_PORT=9443` to move the listener.
+
+The HTTPS listener admits tailnet peers only, exactly like the plain forwarder,
+and the launch token and session cookie still authenticate the browser.
+
+The PortableTailscale bridge is not covered: that node terminates the tunnel
+itself and forwards plain HTTP, so a bridged deployment keeps the plain origin
+and its secure-context limits.
 
 ## No Tailscale installation (PortableTailscale bridge)
 
@@ -114,7 +153,9 @@ dsh web --patch <path-to>/cordis.patch.yml
 |---|---|
 | `package.json` | Bundle manifest (`dsh.bundle.patch`) and the plugin entry point |
 | `cordis.patch.yml` | Bundle layer: the `connection` trust authorities plus the `remote-operator` host row |
-| `lib/index.js` | Host plugin: tailnet TCP forwarders, fence authorities, operator transport global |
+| `lib/index.js` | Host plugin: tailnet TCP forwarders, fence authorities, operator transport global, HTTPS bring-up |
+| `lib/relay.js` | Byte relay shared by the plain and TLS listeners |
+| `lib/tls.js` | Certificate acquisition (`files` → `tailscale cert` → self-signed) and the TLS listener |
 | `selfcheck.ts` | Verification test for the manifest, patch, injection table, and forwarder relay |
 
 ## Verification
@@ -129,3 +170,5 @@ ss -tlnp | grep 3080        # one loopback listener by DSH, one per tailnet addr
 - **No `dsh-remote:` URL printed** — the interface scan found no Tailscale IPv4. Confirm `tailscale up` and `ip -4 addr show tailscale0`, then restart `dsh web`.
 - **Tailnet requests answer 403** — something replaced the `connection` row's `trustedHosts` in a later profile layer; it must keep spreading `ctx.remoteBind.authorities`.
 - **Port already in use on the tailnet address** — another process owns that address/port; the plugin logs the failed authority and keeps serving the rest.
+- **`navigator.mediaDevices` is undefined / a voice plugin cannot record** — the page is on `http://`. Open the printed `https://…` URL instead (or `DSH_REMOTE_HTTPS_PORT` if 8443 is taken).
+- **The browser warns about the certificate** — no trusted tailnet certificate was available, so a self-signed one is served. Accept it once, or run `sudo tailscale set --operator=$USER` and restart to let `tailscale cert` issue a real one.
