@@ -19,6 +19,7 @@
     "selfcheck": "node --experimental-strip-types selfcheck.ts"
   },
   "files": [
+    "lib/announce.js",
     "lib/index.js",
     "lib/relay.js",
     "lib/tls.js",

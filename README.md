@@ -28,19 +28,23 @@ Bring Tailscale up **before** starting the server: the plugin samples the interf
 dsh web
 ```
 
-DSH still binds its loopback listener, and the bundle prints a tokenized tailnet URL for each Tailscale address, plus the HTTPS URL that gives browsers a secure context:
+DSH still binds its loopback listener. The bundle then tests every tailnet URL it could offer with a real request and prints only the ones that actually reach DSH, so the URL you copy works right now:
 
 ```
 dsh web: http://127.0.0.1:3080?token=...
-dsh-remote: http://100.x.y.z:3080?token=...
-dsh-remote: http://machine.tail-scale.ts.net:3080?token=...
-dsh-remote: https://100.x.y.z:8443?token=...
-dsh-remote: https://machine.tail-scale.ts.net:8443?token=...
+dsh-remote: open: https://machine.tail-scale.ts.net:3080?token=...
+dsh-remote: also: https://100.x.y.z:8443?token=...
 ```
 
-The MagicDNS name line appears when `tailscale status` names this machine: browsers reach it by that name, so the name is both printed and added to the fence authorities next to the addresses.
+- `open:` is the URL to use from any tailnet device. Trusted HTTPS wins, then plain HTTP.
+- `also:` is another verified route to the same GUI.
+- A listener that failed to bind contributes **no** URL, so a dead port can never be printed.
+- A verified HTTPS URL whose certificate the browser does not trust is printed as `dsh-remote: self-signed: …` with the browser-warning caveat, never as `open:`. The warning otherwise returns on every reload; run `sudo tailscale set --operator=$USER` and restart to let `tailscale cert` issue a trusted one.
+- When nothing answers, the bundle says `none of N candidate URL(s) answered` instead of inviting a click that cannot work.
 
-Open the `dsh-remote` line from any tailnet device.
+The MagicDNS name is tested next to the interface addresses: browsers reach this machine by that name, so it is both announced and added to the fence authorities.
+
+Already running `tailscale serve` on the tailnet port? The plain forwarder then loses the bind with `EADDRINUSE` (the error is logged), and the plugin tests the incumbent's `https://` URL instead. A served deployment therefore prints the serve URL, not a dead plain-HTTP one.
 
 ## How It Works
 
@@ -169,6 +173,7 @@ ss -tlnp | grep 3080        # one loopback listener by DSH, one per tailnet addr
 
 - **No `dsh-remote:` URL printed** — the interface scan found no Tailscale IPv4. Confirm `tailscale up` and `ip -4 addr show tailscale0`, then restart `dsh web`.
 - **Tailnet requests answer 403** — something replaced the `connection` row's `trustedHosts` in a later profile layer; it must keep spreading `ctx.remoteBind.authorities`.
-- **Port already in use on the tailnet address** — another process owns that address/port; the plugin logs the failed authority and keeps serving the rest.
+- **`cannot listen on … EADDRINUSE`** — another program (`tailscale serve` is the usual one) already owns that tailnet port. The plugin keeps serving the rest, and the announcement tests the incumbent's URL, so the printed `open:` line still works.
 - **`navigator.mediaDevices` is undefined / a voice plugin cannot record** — the page is on `http://`. Open the printed `https://…` URL instead (or `DSH_REMOTE_HTTPS_PORT` if 8443 is taken).
-- **The browser warns about the certificate** — no trusted tailnet certificate was available, so a self-signed one is served. Accept it once, or run `sudo tailscale set --operator=$USER` and restart to let `tailscale cert` issue a real one.
+- **The browser warns about the certificate** — no trusted tailnet certificate was available, so a self-signed one is served and announced as `dsh-remote: self-signed: …`. Run `sudo tailscale set --operator=$USER` and restart to let `tailscale cert` issue a real one; the self-signed URL then disappears from the log.
+- **`dsh-remote: open: …` does not load but `also:` does** — the two routes differ in certificate trust (an IP address is not in the tailnet certificate). Prefer the MagicDNS `open:` line.
