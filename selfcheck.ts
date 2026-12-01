@@ -817,3 +817,52 @@ try {
   else process.env.DSH_REMOTE_TLS = savedTlsMode
 }
 assert.strictEqual(certificateAsked, false, 'a disabled HTTPS listener never touches certificates')
+
+// `8443` closed is the normal end state once `tailscale serve` fronts the tailnet
+// port: the front door is still HTTPS, and the journal line `systemctl status`
+// shows must be that URL. The plain twin answers the proxy's 400, so announcing
+// it sends the operator to a dead origin that cannot reconnect.
+const fronted = fakeContext(['100.64.0.12'])
+plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
+plugin.internals.startForwarders = async () => ({
+  bound: [],
+  failures: [{ address: '100.64.0.12', error: Object.assign(new Error('listen EADDRINUSE: address already in use 100.64.0.12:3080'), { code: 'EADDRINUSE' }) }],
+  close() {},
+})
+plugin.internals.probeUrl = async (candidate) => candidate.url === 'https://virt.tail316328.ts.net:3080'
+let tlsAskedWithSecondPortOff = false
+plugin.internals.startTlsServers = async () => {
+  tlsAskedWithSecondPortOff = true
+  return { bound: [], failures: [], close() {} }
+}
+const frontedFenceCalls = fenceCalls.length
+const frontedLines: string[] = []
+const frontedErrors: string[] = []
+const frontedRuns: ((ctx: unknown) => void)[] = []
+const frontedConfig = {
+  ...fronted.ctx,
+  inject(_services: string[], run4: (ctx: unknown) => void) {
+    frontedRuns.push(run4)
+    return () => {}
+  },
+}
+const savedFrontedLog = console.log
+const savedFrontedError = console.error
+process.env.DSH_REMOTE_TLS = 'off'
+try {
+  console.log = (line: string) => { frontedLines.push(line) }
+  console.error = (line: string) => { frontedErrors.push(line) }
+  plugin.apply(frontedConfig as never)
+  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
+  for (const run4 of frontedRuns) run4({ connection: { authenticatedUrl: (base: string) => `${base}?token=t` } })
+  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
+} finally {
+  console.log = savedFrontedLog
+  console.error = savedFrontedError
+  if (savedTlsMode === undefined) delete process.env.DSH_REMOTE_TLS
+  else process.env.DSH_REMOTE_TLS = savedTlsMode
+}
+assert.deepStrictEqual(frontedLines, ['dsh-remote: open: https://virt.tail316328.ts.net:3080?token=t'], 'a tailnet port fronted over HTTPS is announced as HTTPS even with the second listener off')
+assert.deepStrictEqual(frontedErrors, ['dsh-remote: cannot listen on 100.64.0.12:3080 (listen EADDRINUSE: address already in use 100.64.0.12:3080)'], 'the lost bind is still explained, so the dead plain URL is not a mystery')
+assert.strictEqual(tlsAskedWithSecondPortOff, false, 'a disabled HTTPS listener starts no listener')
+assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.port), [3080], 'and trusts only the port it serves')
