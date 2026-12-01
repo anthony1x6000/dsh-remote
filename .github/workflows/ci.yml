@@ -44,6 +44,10 @@ jobs:
       # Tarball installs only see `files`-whitelisted content: prove the
       # published payload mounts the layer on its own.
       - run: pnpm pack --pack-destination /tmp/remote-pkg
+      # The HTTPS listener is real code in its own modules: a `files` whitelist
+      # that misses them would ship a bundle that boots without HTTPS.
+      - run: tar -tzf /tmp/remote-pkg/*.tgz | grep 'package/lib/tls.js'
+      - run: tar -tzf /tmp/remote-pkg/*.tgz | grep 'package/lib/relay.js'
       - run: $DSH --profile ci-remote-pack --from-default-profile web --dump-config > /dev/null
       - run: $DSH plugin --profile ci-remote-pack add /tmp/remote-pkg/*.tgz
       - run: "! $DSH --profile ci-remote-pack --dump-config | grep -A 8 'id: webserver' | grep '0.0.0.0'"

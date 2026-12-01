@@ -1,7 +1,7 @@
 {
   "name": "dsh-remote",
-  "version": "0.2.0",
-  "description": "Serve the DSH webserver over Tailscale, with remote model and API-key editing",
+  "version": "0.3.0",
+  "description": "Serve the DSH webserver over Tailscale (with HTTPS for secure-context features), with remote model and API-key editing",
   "keywords": [
     "deepseek-harness",
     "dsh-plugin",
@@ -20,6 +20,8 @@
   },
   "files": [
     "lib/index.js",
+    "lib/relay.js",
+    "lib/tls.js",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"

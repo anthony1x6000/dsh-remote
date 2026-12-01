@@ -1,9 +1,12 @@
 import assert from 'node:assert'
+import { execFileSync } from 'node:child_process'
+import { X509Certificate } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { connect as tlsConnect } from 'node:tls'
 import { pathToFileURL } from 'node:url'
 
 const root = import.meta.dirname
@@ -54,6 +57,17 @@ interface ForwarderOptions {
   targetPort: number
   allow?: (address: string | undefined) => boolean
 }
+interface TlsOptions extends ForwarderOptions {
+  cert: string
+  key: string
+}
+interface Certificate {
+  cert: string
+  key: string
+  source: string
+  certFile: string
+  keyFile: string
+}
 
 const plugin = await import(pathToFileURL(join(root, entryFile)).href) as {
   name: string
@@ -78,6 +92,9 @@ const plugin = await import(pathToFileURL(join(root, entryFile)).href) as {
     tailscaleIPv4(): string[]
     tailscaleFqdn(): string
     startForwarders(options: ForwarderOptions): Promise<Forwarders>
+    startTlsServers(options: TlsOptions): Promise<Forwarders>
+    httpsPort(env?: NodeJS.ProcessEnv): number | undefined
+    ensureCertificate(options?: Record<string, unknown>): Certificate
     startPortable(ctx: unknown, options: { bin: string, hostname: string, port: number, extra: string[] }): () => void
     syncNotionFence(options: { authorities: string[], port: number }): 'updated' | 'unchanged' | 'skipped'
   }
@@ -110,6 +127,10 @@ function fakeContext(addresses: string[]) {
   // The forwarder has its own end-to-end case above; the apply cases only
   // assert the table, the provided authorities, and the printed URLs.
   plugin.internals.startForwarders = async () => ({ bound: [], failures: [], close() {} })
+  // HTTPS has its own end-to-end case below: keep the apply cases off the
+  // certificate store and off the network.
+  plugin.internals.ensureCertificate = () => ({ cert: 'CERT', key: 'KEY', source: 'self-signed', certFile: '/tmp/self-signed.crt', keyFile: '/tmp/self-signed.key' })
+  plugin.internals.startTlsServers = async () => ({ bound: [], failures: [], close() {} })
   const listeners: ((table: unknown[]) => void)[] = []
   const provided = new Map<string, unknown>()
   const ctx = {
@@ -211,7 +232,10 @@ try {
 const tailnet = fakeContext(['100.64.0.7'])
 plugin.apply(tailnet.ctx as never)
 assert.deepStrictEqual(tailnet.provided.get('remoteBind'), { authorities: ['100.64.0.7'] }, 'the fence learns the forwarded authority')
-assert.deepStrictEqual(fenceCalls.at(-1), { authorities: ['100.64.0.7'], port: 3080 }, 'the tailnet boot syncs the served authority into the plugin fence')
+assert.deepStrictEqual(fenceCalls.slice(-2), [
+  { authorities: ['100.64.0.7'], port: 3080 },
+  { authorities: ['100.64.0.7'], port: 8443 },
+], 'the tailnet boot syncs both served ports into the plugin fence')
 const rows: unknown[] = []
 tailnet.emit(rows)
 // A tailnet browser is the operator: the page must be told it owns the Host,
@@ -405,3 +429,162 @@ try {
 } finally {
   rmSync(fenceDir, { recursive: true, force: true })
 }
+
+// --- HTTPS listener (secure context) ---
+// A plain-HTTP tailnet origin has no navigator.mediaDevices, so a voice plugin
+// cannot record audio from it. The HTTPS listener terminates TLS on a second
+// port and relays the decrypted stream to the same loopback listener.
+const tlsModule = await import(pathToFileURL(join(root, 'lib', 'tls.js')).href) as unknown as {
+  httpsPort(env?: NodeJS.ProcessEnv): number | undefined
+  certificateDir(home?: string): string
+  certificateExpiry(pem: string): number
+  certificateFresh(certFile: string, keyFile: string, now: number): boolean
+  selfSignedArgs(options: { commonName: string, addresses?: string[], certFile: string, keyFile: string, days?: number }): string[]
+  ensureCertificate(options?: Record<string, unknown>): Certificate
+  startTlsServers(options: TlsOptions): Promise<Forwarders>
+}
+
+assert.strictEqual(tlsModule.httpsPort({}), 8443, 'the HTTPS listener defaults to 8443')
+assert.strictEqual(tlsModule.httpsPort({ DSH_REMOTE_HTTPS_PORT: '9443' }), 9443, 'the HTTPS port is configurable')
+for (const off of ['off', 'OFF', '0', 'false', 'none']) {
+  assert.strictEqual(tlsModule.httpsPort({ DSH_REMOTE_TLS: off }), undefined, `DSH_REMOTE_TLS=${off} disables HTTPS`)
+}
+assert.strictEqual(tlsModule.httpsPort({ DSH_REMOTE_TLS: 'auto', DSH_REMOTE_HTTPS_PORT: 'nope' }), 8443, 'a nonsense port falls back to the default')
+assert.strictEqual(tlsModule.certificateDir('/home/op'), join('/home/op', '.dsh', 'dsh-remote', 'tls'), 'generated certificates live under the dsh home')
+assert.strictEqual(tlsModule.certificateExpiry('not a pem'), 0, 'an unparseable certificate has no expiry')
+assert.strictEqual(tlsModule.certificateFresh('/nonexistent/cert.pem', '/nonexistent/key.pem', Date.now()), false, 'a missing certificate is not fresh')
+
+const tlsHome = mkdtempSync(join(tmpdir(), 'dsh-remote-tls-'))
+try {
+  const opensslCalls: string[][] = []
+  // `tailscale cert` is refused without operator rights (the normal
+  // unprivileged case), so the self-signed path must take over.
+  const run = (command: string, args: string[]) => {
+    if (command === 'tailscale') throw new Error('Access denied: cert access denied')
+    opensslCalls.push([command, ...args])
+    execFileSync(command, args)
+  }
+  const first = tlsModule.ensureCertificate({ env: {}, fqdn: 'virt.tail316328.ts.net', addresses: ['100.91.152.18'], home: tlsHome, run })
+  assert.strictEqual(first.source, 'self-signed', 'a refused tailnet certificate falls back to a self-signed pair')
+  assert.strictEqual(opensslCalls.length, 1, 'openssl generates the pair exactly once')
+  assert.match(first.cert, /BEGIN CERTIFICATE/u, 'the certificate is PEM')
+  assert.match(first.key, /BEGIN PRIVATE KEY/u, 'the key is PEM')
+  if (process.platform !== 'win32') assert.strictEqual(statSync(first.keyFile).mode & 0o777, 0o600, 'the generated private key stays private')
+  const decoded = new X509Certificate(first.cert)
+  assert.match(decoded.subjectAltName ?? '', /DNS:virt\.tail316328\.ts\.net/u, 'the MagicDNS name is a subject alternative name')
+  assert.match(decoded.subjectAltName ?? '', /IP Address:100\.91\.152\.18/u, 'the tailnet address is a subject alternative name too')
+  assert(tlsModule.certificateExpiry(first.cert) > Date.now(), 'the generated certificate is not already expired')
+
+  const reused = tlsModule.ensureCertificate({ env: {}, fqdn: 'virt.tail316328.ts.net', addresses: ['100.91.152.18'], home: tlsHome, run, now: Date.now() })
+  assert.strictEqual(reused.source, 'self-signed')
+  assert.strictEqual(opensslCalls.length, 1, 'a fresh cached certificate is reused instead of regenerated')
+
+  const explicit = tlsModule.ensureCertificate({
+    env: { DSH_REMOTE_TLS_CERT: first.certFile, DSH_REMOTE_TLS_KEY: first.keyFile },
+    home: tlsHome,
+    run,
+  })
+  assert.strictEqual(explicit.source, 'files', 'operator-supplied certificate files win over generation')
+  assert.strictEqual(explicit.cert, first.cert, 'the supplied certificate is read verbatim')
+  assert.throws(
+    () => tlsModule.ensureCertificate({ env: { DSH_REMOTE_TLS_CERT: first.certFile }, home: tlsHome, run }),
+    /must be set together/u,
+    'a certificate without its key is a configuration error, not a silent fallback',
+  )
+
+  const tlsEcho = await echoServer()
+  try {
+    const secure = await tlsModule.startTlsServers({ addresses: ['127.0.0.1'], port: 0, cert: first.cert, key: first.key, targetPort: tlsEcho.port, allow: () => true })
+    assert.deepStrictEqual(secure.failures, [], 'the HTTPS authority binds')
+    assert.strictEqual(secure.bound.length, 1, 'one HTTPS listener per authority')
+    const reply = await new Promise<string>((resolve, reject) => {
+      const client = tlsConnect({ host: '127.0.0.1', port: secure.bound[0].port, rejectUnauthorized: false })
+      const chunks: Buffer[] = []
+      client.once('error', reject)
+      client.on('secureConnect', () => { client.write('ping') })
+      client.on('data', (chunk: Buffer) => {
+        chunks.push(chunk)
+        if (Buffer.concat(chunks).toString('utf8') === 'ping') {
+          client.end()
+          resolve('ping')
+        }
+      })
+    })
+    assert.strictEqual(reply, 'ping', 'the HTTPS listener relays decrypted bytes to the DSH listener')
+    secure.close()
+
+    // Same admission policy as the plain listener: a non-tailnet peer is
+    // dropped after the handshake, before anything is relayed.
+    const guardedTls = await tlsModule.startTlsServers({ addresses: ['127.0.0.1'], port: 0, cert: first.cert, key: first.key, targetPort: tlsEcho.port, allow: plugin.isTailnetAddress })
+    const realError = console.error
+    console.error = () => {}
+    try {
+      const got = await new Promise<string>((resolve) => {
+        const client = tlsConnect({ host: '127.0.0.1', port: guardedTls.bound[0].port, rejectUnauthorized: false })
+        let data = ''
+        client.on('secureConnect', () => { client.write('ping') })
+        client.on('data', (chunk: Buffer) => { data += chunk.toString('utf8') })
+        client.once('error', () => resolve(data))
+        client.once('close', () => resolve(data))
+      })
+      assert.strictEqual(got, '', 'a non-tailnet peer is refused on the HTTPS listener too')
+    } finally {
+      console.error = realError
+      guardedTls.close()
+    }
+  } finally {
+    await tlsEcho.close()
+  }
+} finally {
+  rmSync(tlsHome, { recursive: true, force: true })
+}
+
+// apply() serves HTTPS next to HTTP, trusts the HTTPS port in plugin fences,
+// and prints a tokenized https URL for every tailnet name.
+fenceCalls.length = 0
+const secureContext = fakeContext(['100.64.0.9'])
+// A bound listener is what makes apply() print the secure URLs.
+plugin.internals.startTlsServers = async () => ({ bound: [{ address: '100.64.0.9', port: 8443 }], failures: [], close() {} })
+const realFqdn = plugin.internals.tailscaleFqdn
+plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
+const secureUrls: string[] = []
+const secureRuns: ((ctx: unknown) => void)[] = []
+const secureConfig = {
+  ...secureContext.ctx,
+  inject(_services: string[], run2: (ctx: unknown) => void) {
+    secureRuns.push(run2)
+    return () => {}
+  },
+}
+const savedSecureLog = console.log
+try {
+  console.log = (line: string) => { secureUrls.push(line) }
+  plugin.apply(secureConfig as never)
+  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
+  for (const run2 of secureRuns) run2({ connection: { authenticatedUrl: (base: string) => `${base}?token=t` } })
+} finally {
+  console.log = savedSecureLog
+  plugin.internals.tailscaleFqdn = realFqdn
+}
+assert.deepStrictEqual(fenceCalls.map((call) => call.port), [3080, 8443], 'both served ports are trusted in plugin fences')
+assert(secureUrls.includes('dsh-remote: https://100.64.0.9:8443?token=t'), 'the HTTPS URL prints for the tailnet address')
+assert(secureUrls.includes('dsh-remote: https://virt.tail316328.ts.net:8443?token=t'), 'the HTTPS URL prints for the MagicDNS name')
+assert(secureUrls.includes('dsh-remote: http://100.64.0.9:3080?token=t'), 'plain HTTP keeps working next to HTTPS')
+
+// DSH_REMOTE_TLS=off leaves the deployment exactly as it was before this
+// feature: one plain listener, no certificate work at all.
+const plainOnly = fakeContext(['100.64.0.10'])
+let certificateAsked = false
+plugin.internals.ensureCertificate = () => {
+  certificateAsked = true
+  return { cert: 'CERT', key: 'KEY', source: 'self-signed', certFile: '/tmp/c.pem', keyFile: '/tmp/k.pem' }
+}
+const savedTlsMode = process.env.DSH_REMOTE_TLS
+process.env.DSH_REMOTE_TLS = 'off'
+try {
+  plugin.apply(plainOnly.ctx as never)
+} finally {
+  if (savedTlsMode === undefined) delete process.env.DSH_REMOTE_TLS
+  else process.env.DSH_REMOTE_TLS = savedTlsMode
+}
+assert.strictEqual(certificateAsked, false, 'a disabled HTTPS listener never touches certificates')
