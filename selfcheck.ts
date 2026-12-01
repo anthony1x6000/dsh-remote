@@ -174,8 +174,20 @@ await announce.announceUrls({
 })
 assert.deepStrictEqual(announceLines, [
   'dsh-remote: open: https://good.tail.ts.net:4890/?token=t',
+], 'a trusted URL that answers is the whole announcement: a certificate-warning fallback next to it is only noise')
+
+// Without a trusted URL the self-signed listener is the only way in, so it is
+// announced with the one command that removes the warning for good.
+const fallbackLines: string[] = []
+await announce.announceUrls({
+  candidates: [{ url: 'https://ss.tail.ts.net:8443', kind: 'self-signed', ca: 'CERT' }],
+  probe: async () => true,
+  buildUrl: (url) => `${url}/?token=t`,
+  log: (line) => { fallbackLines.push(line) },
+})
+assert.deepStrictEqual(fallbackLines, [
   "dsh-remote: self-signed: https://ss.tail.ts.net:8443/?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
-], 'the working URL opens, the dead one stays silent, the self-signed one is labelled')
+], 'a self-signed listener with no trusted alternative is still announced, with the fix')
 
 const silentLines: string[] = []
 await announce.announceUrls({
