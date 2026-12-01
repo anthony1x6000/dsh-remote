@@ -2,6 +2,7 @@ import assert from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { X509Certificate } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
 import { connect } from 'node:net'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -69,11 +70,23 @@ interface Certificate {
   keyFile: string
 }
 
+/** One URL under consideration, and whether the browser would trust it. */
+type Candidate = { url: string, kind: 'https' | 'http' | 'self-signed', ca?: string }
+interface CandidateOptions {
+  fqdn?: string
+  port: number
+  securePort?: number
+  plain?: { bound?: { address: string }[], failures?: { address: string, error: Error }[] }
+  tls?: { bound?: { address: string }[], failures?: { address: string, error: Error }[], source?: string }
+  cert?: string
+}
+
 const plugin = await import(pathToFileURL(join(root, entryFile)).href) as {
   name: string
   inject: string[]
   apply(ctx: unknown): void
   startForwarders(options: ForwarderOptions): Promise<Forwarders>
+  serveTailnet(ctx: unknown, options: { addresses: string[], fqdn: string, port: number, securePort: number | undefined }): () => void
   isTailnetAddress(address: string | undefined): boolean
   tailscaleIPv4(interfaces?: Record<string, { address: string, family: string, internal: boolean }[]>): string[]
   tailscaleFqdn(): string
@@ -97,10 +110,80 @@ const plugin = await import(pathToFileURL(join(root, entryFile)).href) as {
     ensureCertificate(options?: Record<string, unknown>): Certificate
     startPortable(ctx: unknown, options: { bin: string, hostname: string, port: number, extra: string[] }): () => void
     syncNotionFence(options: { authorities: string[], port: number }): 'updated' | 'unchanged' | 'skipped'
+    probeUrl(candidate: Candidate): Promise<boolean>
   }
 }
 assert.strictEqual(plugin.name, 'dsh-remote', 'plugin name matches the row name')
 assert(plugin.inject.includes('webServer'), 'plugin activates after the webserver it forwards to')
+
+// --- URL announcement ---
+// The operator copies one URL from the boot log, so a URL is only printed when
+// a real request reaches DSH through it. These cases pin the rules that keep a
+// dead port or an untrusted certificate out of that line.
+const announce = await import(pathToFileURL(join(root, 'lib', 'announce.js')).href) as unknown as {
+  ROUTED_STATUSES: Set<number>
+  candidateUrls(options: CandidateOptions): Candidate[]
+  probeUrl(candidate: Candidate): Promise<boolean>
+  announceUrls(options: {
+    candidates: Candidate[]
+    probe?: (candidate: Candidate) => Promise<boolean>
+    buildUrl?: (url: string) => string
+    log?: (line: string) => void
+  }): Promise<{ verified: Candidate[] }>
+}
+
+assert.deepStrictEqual(announce.candidateUrls({ port: 4890 }), [], 'nothing bound means nothing to announce')
+assert.deepStrictEqual(
+  announce.candidateUrls({ fqdn: 'virt.tail.ts.net', port: 4890, plain: { bound: [{ address: '100.64.0.7' }] } }).map((candidate) => candidate.url),
+  ['http://100.64.0.7:4890', 'http://virt.tail.ts.net:4890'],
+  'a bound plain listener offers its address and the MagicDNS name',
+)
+const takenPort = announce.candidateUrls({
+  fqdn: 'virt.tail.ts.net',
+  port: 4890,
+  plain: { bound: [], failures: [{ address: '100.64.0.7', error: Object.assign(new Error('listen EADDRINUSE'), { code: 'EADDRINUSE' }) }] },
+})
+assert.deepStrictEqual(takenPort.map((candidate) => candidate.kind), ['https', 'https', 'http', 'http'], 'a port owned by another process is probed under both schemes, HTTPS first')
+assert.deepStrictEqual(
+  announce.candidateUrls({ port: 4890, securePort: 8443, tls: { bound: [{ address: '100.64.0.7' }], source: 'self-signed' }, cert: 'CERT' }),
+  [{ url: 'https://100.64.0.7:8443', kind: 'self-signed', ca: 'CERT' }],
+  'a self-signed listener carries its own certificate for verification',
+)
+assert.deepStrictEqual(
+  announce.candidateUrls({
+    fqdn: 'virt.tail.ts.net',
+    port: 4890,
+    securePort: 8443,
+    plain: { bound: [{ address: '100.64.0.7' }] },
+    tls: { bound: [{ address: '100.64.0.7' }], source: 'tailscale' },
+  }).map((candidate) => candidate.kind),
+  ['https', 'https', 'http', 'http'],
+  'a trusted HTTPS URL outranks the plain one',
+)
+
+const announceLines: string[] = []
+await announce.announceUrls({
+  candidates: [
+    { url: 'https://good.tail.ts.net:4890', kind: 'https' },
+    { url: 'http://dead.tail.ts.net:4890', kind: 'http' },
+    { url: 'https://ss.tail.ts.net:8443', kind: 'self-signed', ca: 'CERT' },
+  ],
+  probe: async (candidate) => candidate.url !== 'http://dead.tail.ts.net:4890',
+  buildUrl: (url) => `${url}/?token=t`,
+  log: (line) => { announceLines.push(line) },
+})
+assert.deepStrictEqual(announceLines, [
+  'dsh-remote: open: https://good.tail.ts.net:4890/?token=t',
+  "dsh-remote: self-signed: https://ss.tail.ts.net:8443/?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
+], 'the working URL opens, the dead one stays silent, the self-signed one is labelled')
+
+const silentLines: string[] = []
+await announce.announceUrls({
+  candidates: [{ url: 'http://dead:1', kind: 'http' }],
+  probe: async () => false,
+  log: (line) => { silentLines.push(line) },
+})
+assert.deepStrictEqual(silentLines, ['dsh-remote: none of 1 candidate URL(s) answered; see the listener errors above'], 'an unreachable deployment says so instead of inviting a click')
 
 // apply() may update another plugin's fence at boot; stub the seam before the
 // first apply() call so a developer's real ~/.dsh/notion.json is never touched.
@@ -122,15 +205,21 @@ assert.deepStrictEqual(plugin.tailscaleIPv4({
 }), ['100.92.191.33'], 'only tailscale IPv4 rows are forwarded')
 
 /** Minimal host context: capture index-inject listeners, provide, and effects. */
-function fakeContext(addresses: string[]) {
+function fakeContext(
+  addresses: string[],
+  forwards: { bound?: { address: string, port: number }[], failures?: { address: string, error: Error }[] } = {},
+) {
   plugin.internals.tailscaleIPv4 = () => addresses
   // The forwarder has its own end-to-end case above; the apply cases only
-  // assert the table, the provided authorities, and the printed URLs.
-  plugin.internals.startForwarders = async () => ({ bound: [], failures: [], close() {} })
+  // assert the table, the provided authorities, and the verified URLs.
+  plugin.internals.startForwarders = async () => ({ bound: [], failures: [], close() {}, ...forwards })
   // HTTPS has its own end-to-end case below: keep the apply cases off the
   // certificate store and off the network.
   plugin.internals.ensureCertificate = () => ({ cert: 'CERT', key: 'KEY', source: 'self-signed', certFile: '/tmp/self-signed.crt', keyFile: '/tmp/self-signed.key' })
   plugin.internals.startTlsServers = async () => ({ bound: [], failures: [], close() {} })
+  // A URL check is a live request; the apply cases only assert what the plugin
+  // does with a verified answer.
+  plugin.internals.probeUrl = async () => true
   const listeners: ((table: unknown[]) => void)[] = []
   const provided = new Map<string, unknown>()
   const ctx = {
@@ -269,7 +358,7 @@ assert.strictEqual(fqdnPlugin.parseTailscaleFqdn('{"Self":{"DNSName":""}}'), '',
 assert.strictEqual(fqdnPlugin.parseTailscaleFqdn('not json'), '', 'unparseable status yields no authority')
 assert.strictEqual(fqdnPlugin.parseTailscaleFqdn('{}'), '', 'a missing self yields no authority')
 
-const withFqdn = fakeContext(['100.92.191.33'])
+const withFqdn = fakeContext(['100.92.191.33'], { bound: [{ address: '100.92.191.33', port: 3080 }] })
 const realTailscaleFqdn = plugin.internals.tailscaleFqdn
 plugin.internals.tailscaleFqdn = () => 'virt-agentpc.tail316328.ts.net'
 const urlsPrinted: string[] = []
@@ -285,16 +374,20 @@ const withFqdnCtx = {
 try {
   console.log = (line: string) => { urlsPrinted.push(line) }
   plugin.apply(withFqdnCtx as never)
+  // The announcement runs after the listeners settle and after the connection
+  // service resolves, so the fake drives both halves explicitly.
+  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
   urlRun?.({ connection: { authenticatedUrl: (base: string) => `${base}?token=t` } })
+  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
 } finally {
   console.log = realInjectLog
   plugin.internals.tailscaleFqdn = realTailscaleFqdn
 }
 assert.deepStrictEqual(withFqdn.provided.get('remoteBind'), { authorities: ['100.92.191.33', 'virt-agentpc.tail316328.ts.net'] }, 'the FQDN is trusted next to the addresses')
 assert.deepStrictEqual(urlsPrinted, [
-  'dsh-remote: http://100.92.191.33:3080?token=t',
-  'dsh-remote: http://virt-agentpc.tail316328.ts.net:3080?token=t',
-], 'a tokenized URL prints for every address and the FQDN')
+  'dsh-remote: open: http://100.92.191.33:3080?token=t',
+  'dsh-remote: also: http://virt-agentpc.tail316328.ts.net:3080?token=t',
+], 'the bound address opens, the MagicDNS name is offered as an alternate')
 
 // --- Portable bridge (no Tailscale interface on the machine) ---
 
@@ -535,15 +628,52 @@ try {
   } finally {
     await tlsEcho.close()
   }
+
+  // A URL counts only when DSH answers through it. The probe must accept a
+  // verified DSH response, reject a closed port, reject a self-signed
+  // certificate it does not know, and accept that same certificate when it is
+  // the one this deployment generated.
+  const routed = createHttpServer((_request, response) => {
+    response.statusCode = 401
+    response.end('dsh web authentication required')
+  })
+  await new Promise<void>((resolve, reject) => {
+    routed.once('error', reject)
+    routed.listen(0, '127.0.0.1', resolve)
+  })
+  const routedAddress = routed.address()
+  const routedPort = typeof routedAddress === 'object' && routedAddress !== null ? routedAddress.port : 0
+  const localHome = mkdtempSync(join(tmpdir(), 'dsh-remote-local-'))
+  try {
+    assert.strictEqual(await announce.probeUrl({ url: `http://127.0.0.1:${routedPort}/` }), true, 'a DSH 401 proves the URL routes')
+    const refused = createServer()
+    await new Promise<void>((resolve) => { refused.listen(0, '127.0.0.1', resolve) })
+    const refusedAddress = refused.address()
+    const refusedPort = typeof refusedAddress === 'object' && refusedAddress !== null ? refusedAddress.port : 0
+    await new Promise<void>((resolve) => { refused.close(() => { resolve() }) })
+    assert.strictEqual(await announce.probeUrl({ url: `http://127.0.0.1:${refusedPort}/` }), false, 'a closed port is not announced')
+
+    const localPair = tlsModule.ensureCertificate({ env: {}, fqdn: 'localhost', addresses: ['127.0.0.1'], home: localHome, run })
+    const tlsFront = await tlsModule.startTlsServers({ addresses: ['127.0.0.1'], port: 0, cert: localPair.cert, key: localPair.key, targetPort: routedPort, allow: () => true })
+    try {
+      assert.strictEqual(await announce.probeUrl({ url: `https://127.0.0.1:${tlsFront.bound[0].port}/`, ca: localPair.cert }), true, 'the HTTPS listener verifies against its own certificate')
+      assert.strictEqual(await announce.probeUrl({ url: `https://127.0.0.1:${tlsFront.bound[0].port}/` }), false, 'a self-signed listener is untrusted without its certificate')
+    } finally {
+      tlsFront.close()
+    }
+  } finally {
+    await new Promise<void>((resolve) => { routed.close(() => { resolve() }) })
+    rmSync(localHome, { recursive: true, force: true })
+  }
 } finally {
   rmSync(tlsHome, { recursive: true, force: true })
 }
 
-// apply() serves HTTPS next to HTTP, trusts the HTTPS port in plugin fences,
-// and prints a tokenized https URL for every tailnet name.
+// apply() serves HTTPS next to HTTP and trusts the HTTPS port in plugin fences.
+// A self-signed certificate is announced as a labelled fallback: it never gets
+// the `open:` label that tells the operator to click it.
 fenceCalls.length = 0
-const secureContext = fakeContext(['100.64.0.9'])
-// A bound listener is what makes apply() print the secure URLs.
+const secureContext = fakeContext(['100.64.0.9'], { bound: [{ address: '100.64.0.9', port: 3080 }] })
 plugin.internals.startTlsServers = async () => ({ bound: [{ address: '100.64.0.9', port: 8443 }], failures: [], close() {} })
 const realFqdn = plugin.internals.tailscaleFqdn
 plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
@@ -562,14 +692,51 @@ try {
   plugin.apply(secureConfig as never)
   await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
   for (const run2 of secureRuns) run2({ connection: { authenticatedUrl: (base: string) => `${base}?token=t` } })
+  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
 } finally {
   console.log = savedSecureLog
   plugin.internals.tailscaleFqdn = realFqdn
 }
 assert.deepStrictEqual(fenceCalls.map((call) => call.port), [3080, 8443], 'both served ports are trusted in plugin fences')
-assert(secureUrls.includes('dsh-remote: https://100.64.0.9:8443?token=t'), 'the HTTPS URL prints for the tailnet address')
-assert(secureUrls.includes('dsh-remote: https://virt.tail316328.ts.net:8443?token=t'), 'the HTTPS URL prints for the MagicDNS name')
-assert(secureUrls.includes('dsh-remote: http://100.64.0.9:3080?token=t'), 'plain HTTP keeps working next to HTTPS')
+assert.deepStrictEqual(secureUrls, [
+  'dsh-remote: open: http://100.64.0.9:3080?token=t',
+  'dsh-remote: also: http://virt.tail316328.ts.net:3080?token=t',
+  "dsh-remote: self-signed: https://100.64.0.9:8443?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
+  "dsh-remote: self-signed: https://virt.tail316328.ts.net:8443?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
+], 'the trusted plain URL opens; the self-signed HTTPS pair is labelled, never offered as the URL to open')
+
+// The incident this announcement exists for: `tailscale serve` already owns the
+// tailnet port, so the plain forwarder loses the bind and the URL it would have
+// printed is dead. The live HTTPS URL the incumbent fronts is announced, and
+// nothing else.
+const served = fakeContext(['100.64.0.11'])
+plugin.internals.startForwarders = async () => ({
+  bound: [],
+  failures: [{ address: '100.64.0.11', error: Object.assign(new Error('listen EADDRINUSE: address already in use 100.64.0.11:3080'), { code: 'EADDRINUSE' }) }],
+  close() {},
+})
+plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
+plugin.internals.probeUrl = async (candidate) => candidate.url === 'https://virt.tail316328.ts.net:3080'
+const servedUrls: string[] = []
+const servedRuns: ((ctx: unknown) => void)[] = []
+const servedConfig = {
+  ...served.ctx,
+  inject(_services: string[], run3: (ctx: unknown) => void) {
+    servedRuns.push(run3)
+    return () => {}
+  },
+}
+const savedServedLog = console.log
+try {
+  console.log = (line: string) => { servedUrls.push(line) }
+  plugin.apply(servedConfig as never)
+  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
+  for (const run3 of servedRuns) run3({ connection: { authenticatedUrl: (base: string) => `${base}?token=t` } })
+  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
+} finally {
+  console.log = savedServedLog
+}
+assert.deepStrictEqual(servedUrls, ['dsh-remote: open: https://virt.tail316328.ts.net:3080?token=t'], 'a port lost to another process yields the live HTTPS URL, never the dead plain one')
 
 // DSH_REMOTE_TLS=off leaves the deployment exactly as it was before this
 // feature: one plain listener, no certificate work at all.
