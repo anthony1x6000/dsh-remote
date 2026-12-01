@@ -39,12 +39,14 @@ dsh-remote: also: https://100.x.y.z:8443?token=...
 - `open:` is the URL to use from any tailnet device. Trusted HTTPS wins, then plain HTTP.
 - `also:` is another verified route to the same GUI.
 - A listener that failed to bind contributes **no** URL, so a dead port can never be printed.
-- A verified HTTPS URL whose certificate the browser does not trust is printed as `dsh-remote: self-signed: …` with the browser-warning caveat, never as `open:`. The warning otherwise returns on every reload; run `sudo tailscale set --operator=$USER` and restart to let `tailscale cert` issue a trusted one.
+- A verified HTTPS URL whose certificate the browser does not trust is printed as `dsh-remote: self-signed: …` with the browser-warning caveat, never as `open:` — and only when no trusted HTTPS URL answered. Once one does, the fallback is left out: the warning returns on every reload, so the only useful answer is the trusted URL. If the fallback is all you have, `sudo tailscale set --operator=$USER` (or a certificate placed with `DSH_REMOTE_TLS_CERT`/`DSH_REMOTE_TLS_KEY`) removes it for good.
 - When nothing answers, the bundle says `none of N candidate URL(s) answered` instead of inviting a click that cannot work.
 
 The MagicDNS name is tested next to the interface addresses: browsers reach this machine by that name, so it is both announced and added to the fence authorities.
 
 Already running `tailscale serve` on the tailnet port? The plain forwarder then loses the bind with `EADDRINUSE` (the error is logged), and the plugin tests the incumbent's `https://` URL instead. A served deployment therefore prints the serve URL, not a dead plain-HTTP one.
+
+That incumbent is also a complete front door, so no second HTTPS listener is opened beside it: `dsh-remote: 3080 is already served over HTTPS by another process; not opening a second HTTPS port`. One GUI, one port, one certificate — the trusted one. `DSH_REMOTE_TLS=off` states the same intent explicitly and skips the certificate work entirely; `DSH_REMOTE_HTTPS_PORT` relocates the listener when you do want one of your own.
 
 ## How It Works
 
@@ -175,5 +177,6 @@ ss -tlnp | grep 3080        # one loopback listener by DSH, one per tailnet addr
 - **Tailnet requests answer 403** — something replaced the `connection` row's `trustedHosts` in a later profile layer; it must keep spreading `ctx.remoteBind.authorities`.
 - **`cannot listen on … EADDRINUSE`** — another program (`tailscale serve` is the usual one) already owns that tailnet port. The plugin keeps serving the rest, and the announcement tests the incumbent's URL, so the printed `open:` line still works.
 - **`navigator.mediaDevices` is undefined / a voice plugin cannot record** — the page is on `http://`. Open the printed `https://…` URL instead (or `DSH_REMOTE_HTTPS_PORT` if 8443 is taken).
-- **The browser warns about the certificate** — no trusted tailnet certificate was available, so a self-signed one is served and announced as `dsh-remote: self-signed: …`. Run `sudo tailscale set --operator=$USER` and restart to let `tailscale cert` issue a real one; the self-signed URL then disappears from the log.
+- **The browser warns about the certificate** — no trusted tailnet certificate was available, so a self-signed one is served and announced as `dsh-remote: self-signed: …`. This line only appears when no trusted HTTPS URL answered: front the port with `tailscale serve`, run `sudo tailscale set --operator=$USER` and restart, or point `DSH_REMOTE_TLS_CERT`/`DSH_REMOTE_TLS_KEY` at a real certificate. Either way the line disappears.
+- **Nothing listens on the HTTPS port any more** — intended, when another process already serves the tailnet port over HTTPS. Set `DSH_REMOTE_TLS=off` if you want the plugin never to attempt a certificate at all, or `DSH_REMOTE_HTTPS_PORT` to give it a port of its own.
 - **`dsh-remote: open: …` does not load but `also:` does** — the two routes differ in certificate trust (an IP address is not in the tailnet certificate). Prefer the MagicDNS `open:` line.
