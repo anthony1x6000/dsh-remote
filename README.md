@@ -20,6 +20,15 @@ dsh --profile web --dump-config | grep -A 2 'id: connection'
 
 Then restart `dsh web` for the new bundle layer to take effect (bundle installs need a restart; repository plugins don't).
 
+Upgrading is its own step: `add` with the same `#main` specifier reuses the commit already pinned in `pnpm-lock.yaml`, so it can report success and change nothing. Move the install deliberately and check what the profile runs:
+
+```sh
+dsh plugin --profile web update dsh-remote        # re-resolves #main
+test -f ~/.dsh/profiles/web/node_modules/dsh-remote/lib/announce.js && echo current
+```
+
+Pin `github:anthony1x6000/dsh-remote#<commit>` instead when you want a fixed version rather than the branch head.
+
 To uninstall: `dsh plugin --profile web remove dsh-remote` (then restart). Note `remove` prunes the bundle layer but never touches your own patch file.
 
 Bring Tailscale up **before** starting the server: the plugin samples the interfaces once at boot. Then:
@@ -180,3 +189,4 @@ ss -tlnp | grep 3080        # one loopback listener by DSH, one per tailnet addr
 - **The browser warns about the certificate** — no trusted tailnet certificate was available, so a self-signed one is served and announced as `dsh-remote: self-signed: …`. This line only appears when no trusted HTTPS URL answered: front the port with `tailscale serve`, run `sudo tailscale set --operator=$USER` and restart, or point `DSH_REMOTE_TLS_CERT`/`DSH_REMOTE_TLS_KEY` at a real certificate. Either way the line disappears.
 - **Nothing listens on the HTTPS port any more** — intended, when another process already serves the tailnet port over HTTPS. Set `DSH_REMOTE_TLS=off` if you want the plugin never to attempt a certificate at all, or `DSH_REMOTE_HTTPS_PORT` to give it a port of its own.
 - **`dsh-remote: open: …` does not load but `also:` does** — the two routes differ in certificate trust (an IP address is not in the tailnet certificate). Prefer the MagicDNS `open:` line.
+- **`systemctl status dsh-web` shows plain `http://…` URLs that do not load** — the profile still runs an older copy of the plugin, one from before URLs were verified. `add` keeps the locked commit and bundle code only changes on restart: run `dsh plugin --profile web update dsh-remote`, restart, and the journal tail ends with `dsh-remote: open: https://…`.
