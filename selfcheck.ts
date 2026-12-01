@@ -123,6 +123,13 @@ assert(plugin.inject.includes('webServer'), 'plugin activates after the webserve
 const announce = await import(pathToFileURL(join(root, 'lib', 'announce.js')).href) as unknown as {
   ROUTED_STATUSES: Set<number>
   candidateUrls(options: CandidateOptions): Candidate[]
+  incumbentServesHttps(options: {
+    fqdn?: string
+    addresses?: string[]
+    port: number
+    failures?: { address: string, error: Error }[]
+    probe?: (candidate: Candidate) => Promise<boolean>
+  }): Promise<boolean>
   probeUrl(candidate: Candidate): Promise<boolean>
   announceUrls(options: {
     candidates: Candidate[]
@@ -159,6 +166,31 @@ assert.deepStrictEqual(
   }).map((candidate) => candidate.kind),
   ['https', 'https', 'http', 'http'],
   'a trusted HTTPS URL outranks the plain one',
+)
+
+// Another process owning the port is not by itself a front door: only a
+// trusted `https://` answer proves DSH is reachable through it.
+assert.strictEqual(
+  await announce.incumbentServesHttps({ port: 3080, failures: [] }),
+  false,
+  'a port we never lost needs no incumbent check',
+)
+const heldPort = [{ address: '100.64.0.7', error: Object.assign(new Error('listen EADDRINUSE'), { code: 'EADDRINUSE' }) }]
+assert.strictEqual(
+  await announce.incumbentServesHttps({ port: 3080, failures: heldPort, probe: async () => false }),
+  false,
+  'an incumbent that does not answer over HTTPS is not a front door',
+)
+assert.strictEqual(
+  await announce.incumbentServesHttps({
+    fqdn: 'virt.tail.ts.net',
+    addresses: ['100.64.0.7'],
+    port: 3080,
+    failures: heldPort,
+    probe: async (candidate: Candidate) => candidate.url === 'https://virt.tail.ts.net:3080',
+  }),
+  true,
+  'a trusted HTTPS answer means the incumbent already fronts DSH',
 )
 
 const announceLines: string[] = []
