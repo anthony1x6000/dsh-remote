@@ -793,7 +793,10 @@ try {
 } finally {
   console.log = savedServedLog
 }
-assert.deepStrictEqual(servedUrls, ['dsh-remote: open: https://virt.tail316328.ts.net:3080?token=t'], 'a port lost to another process yields the live HTTPS URL, never the dead plain one')
+assert.deepStrictEqual(servedUrls, [
+  'dsh-remote: 3080 is already served over HTTPS by another process; not opening a second HTTPS port',
+  'dsh-remote: open: https://virt.tail316328.ts.net:3080?token=t',
+], 'a port lost to another process yields the live HTTPS URL and one port, never the dead plain one or a second listener')
 assert.strictEqual(secondTlsAsked, false, 'a port already served over HTTPS opens no second HTTPS listener')
 assert.strictEqual(secondCertificateAsked, false, 'and does no certificate work for one')
 
