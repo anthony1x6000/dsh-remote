@@ -123,6 +123,13 @@ assert(plugin.inject.includes('webServer'), 'plugin activates after the webserve
 const announce = await import(pathToFileURL(join(root, 'lib', 'announce.js')).href) as unknown as {
   ROUTED_STATUSES: Set<number>
   candidateUrls(options: CandidateOptions): Candidate[]
+  incumbentServesHttps(options: {
+    fqdn?: string
+    addresses?: string[]
+    port: number
+    failures?: { address: string, error: Error }[]
+    probe?: (candidate: Candidate) => Promise<boolean>
+  }): Promise<boolean>
   probeUrl(candidate: Candidate): Promise<boolean>
   announceUrls(options: {
     candidates: Candidate[]
@@ -161,6 +168,31 @@ assert.deepStrictEqual(
   'a trusted HTTPS URL outranks the plain one',
 )
 
+// Another process owning the port is not by itself a front door: only a
+// trusted `https://` answer proves DSH is reachable through it.
+assert.strictEqual(
+  await announce.incumbentServesHttps({ port: 3080, failures: [] }),
+  false,
+  'a port we never lost needs no incumbent check',
+)
+const heldPort = [{ address: '100.64.0.7', error: Object.assign(new Error('listen EADDRINUSE'), { code: 'EADDRINUSE' }) }]
+assert.strictEqual(
+  await announce.incumbentServesHttps({ port: 3080, failures: heldPort, probe: async () => false }),
+  false,
+  'an incumbent that does not answer over HTTPS is not a front door',
+)
+assert.strictEqual(
+  await announce.incumbentServesHttps({
+    fqdn: 'virt.tail.ts.net',
+    addresses: ['100.64.0.7'],
+    port: 3080,
+    failures: heldPort,
+    probe: async (candidate: Candidate) => candidate.url === 'https://virt.tail.ts.net:3080',
+  }),
+  true,
+  'a trusted HTTPS answer means the incumbent already fronts DSH',
+)
+
 const announceLines: string[] = []
 await announce.announceUrls({
   candidates: [
@@ -174,8 +206,20 @@ await announce.announceUrls({
 })
 assert.deepStrictEqual(announceLines, [
   'dsh-remote: open: https://good.tail.ts.net:4890/?token=t',
+], 'a trusted URL that answers is the whole announcement: a certificate-warning fallback next to it is only noise')
+
+// Without a trusted URL the self-signed listener is the only way in, so it is
+// announced with the one command that removes the warning for good.
+const fallbackLines: string[] = []
+await announce.announceUrls({
+  candidates: [{ url: 'https://ss.tail.ts.net:8443', kind: 'self-signed', ca: 'CERT' }],
+  probe: async () => true,
+  buildUrl: (url) => `${url}/?token=t`,
+  log: (line) => { fallbackLines.push(line) },
+})
+assert.deepStrictEqual(fallbackLines, [
   "dsh-remote: self-signed: https://ss.tail.ts.net:8443/?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
-], 'the working URL opens, the dead one stays silent, the self-signed one is labelled')
+], 'a self-signed listener with no trusted alternative is still announced, with the fix')
 
 const silentLines: string[] = []
 await announce.announceUrls({
@@ -717,6 +761,19 @@ plugin.internals.startForwarders = async () => ({
 })
 plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
 plugin.internals.probeUrl = async (candidate) => candidate.url === 'https://virt.tail316328.ts.net:3080'
+// A front door that already answers over HTTPS needs no second one: opening
+// our own HTTPS port next to it would publish the same GUI twice, and once
+// behind a certificate the browser complains about.
+let secondTlsAsked = false
+let secondCertificateAsked = false
+plugin.internals.startTlsServers = async () => {
+  secondTlsAsked = true
+  return { bound: [], failures: [], close() {} }
+}
+plugin.internals.ensureCertificate = () => {
+  secondCertificateAsked = true
+  return { cert: 'CERT', key: 'KEY', source: 'self-signed', certFile: '/tmp/c.pem', keyFile: '/tmp/k.pem' }
+}
 const servedUrls: string[] = []
 const servedRuns: ((ctx: unknown) => void)[] = []
 const servedConfig = {
@@ -736,7 +793,12 @@ try {
 } finally {
   console.log = savedServedLog
 }
-assert.deepStrictEqual(servedUrls, ['dsh-remote: open: https://virt.tail316328.ts.net:3080?token=t'], 'a port lost to another process yields the live HTTPS URL, never the dead plain one')
+assert.deepStrictEqual(servedUrls, [
+  'dsh-remote: 3080 is already served over HTTPS by another process; not opening a second HTTPS port',
+  'dsh-remote: open: https://virt.tail316328.ts.net:3080?token=t',
+], 'a port lost to another process yields the live HTTPS URL and one port, never the dead plain one or a second listener')
+assert.strictEqual(secondTlsAsked, false, 'a port already served over HTTPS opens no second HTTPS listener')
+assert.strictEqual(secondCertificateAsked, false, 'and does no certificate work for one')
 
 // DSH_REMOTE_TLS=off leaves the deployment exactly as it was before this
 // feature: one plain listener, no certificate work at all.
