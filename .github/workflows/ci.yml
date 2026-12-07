@@ -11,8 +11,8 @@ jobs:
   selfcheck:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - run: node --experimental-strip-types selfcheck.ts
@@ -22,9 +22,9 @@ jobs:
     env:
       DSH: /tmp/dsh-cli/node_modules/.bin/dsh
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       # Hermetic CLI install (no global bin PATH involved); native builds
@@ -67,17 +67,17 @@ jobs:
       # PortableTailscale ref providing --forward (merged as #18).
       PT_REF: main
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: anthony1x6000/PortableTailscale
           ref: ${{ env.PT_REF }}
           path: portabletailscale
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: portabletailscale/go.mod
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       # Same hermetic CLI install as the install job: the e2e runs a real dsh.
