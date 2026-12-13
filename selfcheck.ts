@@ -2,7 +2,7 @@ import assert from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { X509Certificate } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { createServer as createHttpServer } from 'node:http'
+import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { connect } from 'node:net'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -61,6 +61,7 @@ interface ForwarderOptions {
 interface TlsOptions extends ForwarderOptions {
   cert: string
   key: string
+  rewriteUrl?: (req: { method?: string, url?: string, headers: Record<string, string | string[] | undefined> }) => string | undefined
 }
 interface Certificate {
   cert: string
@@ -92,6 +93,11 @@ const plugin = await import(pathToFileURL(join(root, entryFile)).href) as {
   tailscaleFqdn(): string
   parseTailscaleFqdn(json: string): string
   fenceHosts(authorities: string[], port: number): string[]
+  isTsNetHost(host: string | undefined): boolean
+  tokenlessEnabled(env?: NodeJS.ProcessEnv): boolean
+  tokenlessIndexUrl(options: { method?: string, url?: string, host?: string, forwardedProto?: string | string[], token?: string }): string | undefined
+  announcedUrl(url: string, buildUrl: (url: string) => string, env?: NodeJS.ProcessEnv): string
+  serveIndexRoute(deps: { getConnection(): unknown, port: number }, req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse): Promise<void>
   notionConfigPath(home?: string): string
   notionInstalled(profileDir?: string, home?: string): boolean
   syncNotionFence(options: {
@@ -266,8 +272,16 @@ function fakeContext(
   plugin.internals.probeUrl = async () => true
   const listeners: ((table: unknown[]) => void)[] = []
   const provided = new Map<string, unknown>()
+  const routes: { kind: string, path: string, handler: unknown }[] = []
   const ctx = {
-    webServer: { host: '127.0.0.1', port: 3080 },
+    webServer: {
+      host: '127.0.0.1',
+      port: 3080,
+      register(route2: { kind: string, path: string, handler: unknown }) {
+        routes.push(route2)
+        return () => {}
+      },
+    },
     provide(name: string, value: unknown) {
       provided.set(name, value)
     },
@@ -284,6 +298,7 @@ function fakeContext(
   }
   return {
     ctx,
+    routes,
     provided,
     emit(table: unknown[]) {
       for (const listener of listeners) listener(table)
@@ -389,6 +404,68 @@ for (const ok of ['100.64.0.1', '100.91.152.18', '100.127.255.254', '::ffff:100.
 for (const bad of ['192.168.0.10', '10.0.0.5', '127.0.0.1', '100.63.255.255', '100.128.0.1', '::ffff:192.168.1.2', '::1', 'fd7a:115c:a1e1::1', 'fe80::1', '', undefined]) {
   assert.strictEqual(plugin.isTailnetAddress(bad), false, `${String(bad)} is not a tailnet address`)
 }
+
+// --- Tokenless ts.net HTTPS ---
+// A browser that arrives over HTTPS on this machine's *.ts.net name has
+// already been admitted by the tailnet (trusted certificate or `tailscale
+// serve`), so the printed URL carries no launch token and the first index
+// load exchanges an internally-supplied token for the session cookie.
+for (const ok of ['virt.tail.ts.net', 'virt.tail.ts.net:8443', 'VIRT.TAIL.TS.NET:3080', 'a.ts.net.', 'virt.tail.ts.net.:443']) {
+  assert.strictEqual(plugin.isTsNetHost(ok), true, `${ok} is a ts.net host`)
+}
+for (const bad of ['ts.net', '.ts.net', 'evils.ts.net.evil.com', '100.64.0.7', '100.64.0.7:8443', 'localhost', 'dsh-e2e', '', undefined]) {
+  assert.strictEqual(plugin.isTsNetHost(bad), false, `${String(bad)} is not a ts.net host`)
+}
+
+assert.strictEqual(plugin.tokenlessEnabled({}), true, 'tokenless ts.net HTTPS is on by default')
+for (const off of ['off', 'OFF', '0', 'false', 'none', 'no']) {
+  assert.strictEqual(plugin.tokenlessEnabled({ DSH_REMOTE_TOKENLESS_TSNET: off }), false, `DSH_REMOTE_TOKENLESS_TSNET=${off} restores the token everywhere`)
+}
+
+const tokenlessBase = { method: 'GET', url: '/', host: 'virt.tail.ts.net:8443', forwardedProto: 'https', token: 'sekret' }
+assert.strictEqual(plugin.tokenlessIndexUrl(tokenlessBase), '/?token=sekret', 'a tokenless ts.net HTTPS index load gains the launch token internally')
+assert.strictEqual(plugin.tokenlessIndexUrl({ ...tokenlessBase, url: '/?foo=bar' }), '/?foo=bar&token=sekret', 'other query params survive the injection')
+assert.strictEqual(plugin.tokenlessIndexUrl({ ...tokenlessBase, forwardedProto: 'https, http' }), '/?token=sekret', 'the first forwarded proto decides')
+assert.strictEqual(plugin.tokenlessIndexUrl({ ...tokenlessBase, forwardedProto: ['https'] }), '/?token=sekret', 'an array-valued proto header is read')
+for (const [why, changed] of [
+  ['plain HTTP is not HTTPS', { forwardedProto: 'http' }],
+  ['a missing proto header proves nothing', { forwardedProto: undefined }],
+  ['a ts.net name off HTTPS gets no free token', { host: 'virt.tail.ts.net:3080', forwardedProto: 'http' }],
+  ['an IP authority is not a ts.net name', { host: '100.64.0.7:8443' }],
+  ['only the index load mints the cookie', { method: 'POST' }],
+  ['only the root path mints the cookie', { url: '/api' }],
+  ['an explicit token is left alone', { url: '/?token=wrong' }],
+  ['no token available means no injection', { token: undefined }],
+  ['an empty token is no token', { token: '' }],
+] as const) {
+  assert.strictEqual(plugin.tokenlessIndexUrl({ ...tokenlessBase, ...changed }), undefined, why)
+}
+
+assert.strictEqual(
+  plugin.announcedUrl('https://virt.tail.ts.net:8443', (url) => `${url}?token=t`),
+  'https://virt.tail.ts.net:8443',
+  'a trusted ts.net HTTPS URL is announced without a token',
+)
+assert.strictEqual(
+  plugin.announcedUrl('https://virt.tail.ts.net:3080', (url) => `${url}?token=t`),
+  'https://virt.tail.ts.net:3080',
+  'a `tailscale serve` ts.net HTTPS URL is announced without a token',
+)
+assert.strictEqual(
+  plugin.announcedUrl('https://100.64.0.7:8443', (url) => `${url}?token=t`),
+  'https://100.64.0.7:8443?token=t',
+  'an IP HTTPS URL keeps its token: it is not a ts.net name',
+)
+assert.strictEqual(
+  plugin.announcedUrl('http://virt.tail.ts.net:3080', (url) => `${url}?token=t`),
+  'http://virt.tail.ts.net:3080?token=t',
+  'a plain-HTTP ts.net URL keeps its token',
+)
+assert.strictEqual(
+  plugin.announcedUrl('https://virt.tail.ts.net:8443', (url) => `${url}?token=t`, { DSH_REMOTE_TOKENLESS_TSNET: 'off' }),
+  'https://virt.tail.ts.net:8443?token=t',
+  'the opt-out puts the token back on ts.net HTTPS URLs',
+)
 
 console.log('dsh-remote selfcheck: ok')
 
@@ -629,25 +706,93 @@ try {
     'a certificate without its key is a configuration error, not a silent fallback',
   )
 
-  const tlsEcho = await echoServer()
+  // The HTTPS listener is an HTTP proxy now, not a raw relay: it must
+  // terminate TLS, hand the decrypted request to the loopback listener with
+  // the browser's Host intact, stream bodies both ways, apply the URL
+  // rewrite the tokenless path supplies, and pass protocol upgrades through.
+  const seenUpstream: { method?: string, url?: string, host?: string | string[], proto?: string | string[], body: string }[] = []
+  const tlsUpstream = createHttpServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+    req.once('end', () => {
+      seenUpstream.push({ method: req.method, url: req.url, host: req.headers.host, proto: req.headers['x-forwarded-proto'], body: Buffer.concat(chunks).toString('utf8') })
+      res.writeHead(201, { 'content-type': 'text/plain', 'x-upstream': 'yes', 'content-length': '11' })
+      res.end('upstream-ok')
+    })
+  })
+  tlsUpstream.on('upgrade', (req, socket) => {
+    seenUpstream.push({ method: req.method, url: req.url, host: req.headers.host, proto: req.headers['x-forwarded-proto'], body: '' })
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n')
+    socket.pipe(socket)
+  })
+  await new Promise<void>((resolve, reject) => {
+    tlsUpstream.once('error', reject)
+    tlsUpstream.listen(0, '127.0.0.1', resolve)
+  })
+  const upstreamAddress = tlsUpstream.address()
+  const tlsEcho = { port: typeof upstreamAddress === 'object' && upstreamAddress !== null ? upstreamAddress.port : 0 }
   try {
-    const secure = await tlsModule.startTlsServers({ addresses: ['127.0.0.1'], port: 0, cert: first.cert, key: first.key, targetPort: tlsEcho.port, allow: () => true })
+    const secure = await tlsModule.startTlsServers({
+      addresses: ['127.0.0.1'],
+      port: 0,
+      cert: first.cert,
+      key: first.key,
+      targetPort: tlsEcho.port,
+      allow: () => true,
+      rewriteUrl: (req) => (req.method === 'GET' && req.url === '/' ? '/?token=sekret' : undefined),
+    })
     assert.deepStrictEqual(secure.failures, [], 'the HTTPS authority binds')
     assert.strictEqual(secure.bound.length, 1, 'one HTTPS listener per authority')
-    const reply = await new Promise<string>((resolve, reject) => {
-      const client = tlsConnect({ host: '127.0.0.1', port: secure.bound[0].port, rejectUnauthorized: false })
-      const chunks: Buffer[] = []
+    const httpsCall = (path: string, method: string, body?: string) => new Promise<{ status: number, body: string, header: string | string[] | undefined }>((resolve, reject) => {
+      const client = tlsConnect({ host: '127.0.0.1', port: secure.bound[0].port, rejectUnauthorized: false, servername: 'virt.tail.ts.net' })
       client.once('error', reject)
-      client.on('secureConnect', () => { client.write('ping') })
+      client.on('secureConnect', () => {
+        const payload = body === undefined ? '' : body
+        client.write(`${method} ${path} HTTP/1.1\r\nhost: virt.tail.ts.net:8443\r\nx-forwarded-proto: http\r\ncontent-length: ${Buffer.byteLength(payload)}\r\nconnection: close\r\n\r\n${payload}`)
+      })
+      const chunks: Buffer[] = []
+      client.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+      client.once('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        const split = raw.indexOf('\r\n\r\n')
+        const head = raw.slice(0, split)
+        const upstreamHeader = /^x-upstream: (.*)$/mu.exec(head)?.[1]
+        resolve({ status: Number(/^HTTP\/1\.1 (\d+)/u.exec(head)?.[1] ?? 0), body: raw.slice(split + 4), header: upstreamHeader })
+      })
+    })
+    const indexReply = await httpsCall('/', 'GET')
+    assert.strictEqual(indexReply.status, 201, 'the HTTPS proxy returns the loopback status')
+    assert.strictEqual(indexReply.body.endsWith('upstream-ok'), true, 'the HTTPS proxy returns the loopback body')
+    assert.strictEqual(indexReply.header?.trim(), 'yes', 'the HTTPS proxy returns the loopback headers')
+    assert.deepStrictEqual(seenUpstream.at(-1), {
+      method: 'GET',
+      url: '/?token=sekret',
+      host: 'virt.tail.ts.net:8443',
+      proto: 'https',
+      body: '',
+    }, 'the rewritten index load reaches the loopback listener with the browser Host and an overwritten forwarded proto')
+    const apiReply = await httpsCall('/api/settings', 'POST', 'hello-body')
+    assert.strictEqual(apiReply.status, 201, 'a POST body streams through the HTTPS proxy')
+    assert.strictEqual(seenUpstream.at(-1)?.url, '/api/settings', 'non-index URLs are not rewritten')
+    assert.strictEqual(seenUpstream.at(-1)?.body, 'hello-body', 'the request body arrives intact')
+    const upgradeReply = await new Promise<string>((resolve, reject) => {
+      const client = tlsConnect({ host: '127.0.0.1', port: secure.bound[0].port, rejectUnauthorized: false, servername: 'virt.tail.ts.net' })
+      client.once('error', reject)
+      client.on('secureConnect', () => {
+        client.write('GET /api/socket HTTP/1.1\r\nhost: virt.tail.ts.net:8443\r\nconnection: upgrade\r\nupgrade: echo\r\ncontent-length: 0\r\n\r\n')
+      })
+      let buffer = ''
       client.on('data', (chunk: Buffer) => {
-        chunks.push(chunk)
-        if (Buffer.concat(chunks).toString('utf8') === 'ping') {
+        buffer += chunk.toString('utf8')
+        if (buffer.includes('101') && !buffer.includes('ping')) client.write('ping')
+        if (buffer.includes('ping')) {
           client.end()
-          resolve('ping')
+          resolve(buffer)
         }
       })
     })
-    assert.strictEqual(reply, 'ping', 'the HTTPS listener relays decrypted bytes to the DSH listener')
+    assert.match(upgradeReply, /101/u, 'a protocol upgrade is proxied to the loopback listener')
+    assert.strictEqual(seenUpstream.at(-1)?.url, '/api/socket', 'the upgrade request reaches the loopback listener')
     secure.close()
 
     // Same admission policy as the plain listener: a non-tailnet peer is
@@ -659,7 +804,7 @@ try {
       const got = await new Promise<string>((resolve) => {
         const client = tlsConnect({ host: '127.0.0.1', port: guardedTls.bound[0].port, rejectUnauthorized: false })
         let data = ''
-        client.on('secureConnect', () => { client.write('ping') })
+        client.on('secureConnect', () => { client.write('GET / HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n') })
         client.on('data', (chunk: Buffer) => { data += chunk.toString('utf8') })
         client.once('error', () => resolve(data))
         client.once('close', () => resolve(data))
@@ -670,7 +815,8 @@ try {
       guardedTls.close()
     }
   } finally {
-    await tlsEcho.close()
+    tlsUpstream.closeAllConnections()
+    await new Promise<void>((resolve) => { tlsUpstream.close(() => { resolve() }) })
   }
 
   // A URL counts only when DSH answers through it. The probe must accept a
@@ -746,7 +892,7 @@ assert.deepStrictEqual(secureUrls, [
   'dsh-remote: open: http://100.64.0.9:3080?token=t',
   'dsh-remote: also: http://virt.tail316328.ts.net:3080?token=t',
   "dsh-remote: self-signed: https://100.64.0.9:8443?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
-  "dsh-remote: self-signed: https://virt.tail316328.ts.net:8443?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
+  "dsh-remote: self-signed: https://virt.tail316328.ts.net:8443 (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
 ], 'the trusted plain URL opens; the self-signed HTTPS pair is labelled, never offered as the URL to open')
 
 // The incident this announcement exists for: `tailscale serve` already owns the
@@ -795,7 +941,7 @@ try {
 }
 assert.deepStrictEqual(servedUrls, [
   'dsh-remote: 3080 is already served over HTTPS by another process; not opening a second HTTPS port',
-  'dsh-remote: open: https://virt.tail316328.ts.net:3080?token=t',
+  'dsh-remote: open: https://virt.tail316328.ts.net:3080',
 ], 'a port lost to another process yields the live HTTPS URL and one port, never the dead plain one or a second listener')
 assert.strictEqual(secondTlsAsked, false, 'a port already served over HTTPS opens no second HTTPS listener')
 assert.strictEqual(secondCertificateAsked, false, 'and does no certificate work for one')
@@ -862,7 +1008,125 @@ try {
   if (savedTlsMode === undefined) delete process.env.DSH_REMOTE_TLS
   else process.env.DSH_REMOTE_TLS = savedTlsMode
 }
-assert.deepStrictEqual(frontedLines, ['dsh-remote: open: https://virt.tail316328.ts.net:3080?token=t'], 'a tailnet port fronted over HTTPS is announced as HTTPS even with the second listener off')
+assert.deepStrictEqual(frontedLines, ['dsh-remote: open: https://virt.tail316328.ts.net:3080'], 'a tailnet port fronted over HTTPS is announced as HTTPS even with the second listener off')
 assert.deepStrictEqual(frontedErrors, ['dsh-remote: cannot listen on 100.64.0.12:3080 (listen EADDRINUSE: address already in use 100.64.0.12:3080)'], 'the lost bind is still explained, so the dead plain URL is not a mystery')
 assert.strictEqual(tlsAskedWithSecondPortOff, false, 'a disabled HTTPS listener starts no listener')
 assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.port), [3080], 'and trusts only the port it serves')
+
+// --- Tokenless index route (the `tailscale serve` front door) ---
+// Serve terminates TLS itself and forwards plain HTTP to the loopback
+// listener, so no dsh-remote listener ever sees that traffic. The plugin
+// therefore claims the exact `/` route: a tokenless load that arrived over
+// HTTPS on a ts.net name (serve's `x-forwarded-proto`) is handed to
+// Connection with the launch token attached, minting the usual cookie;
+// every other load is delegated untouched, and a cookie-valid load is
+// served the index through the fallback's own `/index.html` path.
+{
+  const routed = fakeContext(['100.64.0.13'])
+  const savedFqdn = plugin.internals.tailscaleFqdn
+  plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
+  try {
+    plugin.apply(routed.ctx as never)
+  } finally {
+    plugin.internals.tailscaleFqdn = savedFqdn
+  }
+  assert.deepStrictEqual(routed.routes.map((route) => [route.kind, route.path]), [['exact', '/']], 'a ts.net node claims the index route for tokenless HTTPS loads')
+
+  const savedTokenless = process.env.DSH_REMOTE_TOKENLESS_TSNET
+  process.env.DSH_REMOTE_TOKENLESS_TSNET = 'off'
+  const optedOut = fakeContext(['100.64.0.13'])
+  plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
+  try {
+    plugin.apply(optedOut.ctx as never)
+  } finally {
+    plugin.internals.tailscaleFqdn = savedFqdn
+    if (savedTokenless === undefined) delete process.env.DSH_REMOTE_TOKENLESS_TSNET
+    else process.env.DSH_REMOTE_TOKENLESS_TSNET = savedTokenless
+  }
+  assert.deepStrictEqual(optedOut.routes, [], 'the opt-out claims no index route')
+
+  const indexSeen: { url?: string, host?: string | string[], cookie?: string | string[] } = {}
+  const indexServer = createHttpServer((req, res) => {
+    indexSeen.url = req.url
+    indexSeen.host = req.headers.host
+    indexSeen.cookie = req.headers.cookie
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end('<html>gui</html>')
+  })
+  await new Promise<void>((resolve, reject) => {
+    indexServer.once('error', reject)
+    indexServer.listen(0, '127.0.0.1', resolve)
+  })
+  const indexAddress = indexServer.address()
+  const indexPort = typeof indexAddress === 'object' && indexAddress !== null ? indexAddress.port : 0
+
+  // Stand-in with Connection's authorizeIndex contract: a correct token
+  // mints (303), a valid cookie serves (true), anything else is a 401.
+  const seenByConnection: string[] = []
+  const fakeConnection = {
+    authenticatedUrl: (base: string) => `${base}?token=sekret`,
+    authorizeIndex(req: { url?: string, headers: Record<string, string | string[] | undefined> }, res: import('node:http').ServerResponse) {
+      seenByConnection.push(req.url ?? '')
+      if ((req.url ?? '').includes('token=sekret')) {
+        res.writeHead(303, { location: './', 'set-cookie': 'session=ok' })
+        res.end()
+        return false
+      }
+      if ((req.url ?? '').includes('token=')) {
+        res.writeHead(401)
+        res.end('bad token')
+        return false
+      }
+      if (req.headers.cookie === 'session=ok') return true
+      res.writeHead(401)
+      res.end('unauthorized')
+      return false
+    },
+  }
+  const routeServer = createHttpServer((req, res) => {
+    void plugin.serveIndexRoute({ getConnection: () => fakeConnection, port: indexPort }, req, res)
+  })
+  await new Promise<void>((resolve, reject) => {
+    routeServer.once('error', reject)
+    routeServer.listen(0, '127.0.0.1', resolve)
+  })
+  const routeAddress = routeServer.address()
+  const routePort = typeof routeAddress === 'object' && routeAddress !== null ? routeAddress.port : 0
+  const get = (path: string, headers: Record<string, string>) => new Promise<{ status: number, body: string }>((resolve, reject) => {
+    const client = httpRequest({ host: '127.0.0.1', port: routePort, path, headers }, (response) => {
+      const chunks: Buffer[] = []
+      response.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+      response.once('end', () => { resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }) })
+    })
+    client.once('error', reject)
+    client.end()
+  })
+  try {
+    const minted = await get('/', { host: 'virt.tail316328.ts.net:3080', 'x-forwarded-proto': 'https' })
+    assert.strictEqual(minted.status, 303, 'a tokenless ts.net HTTPS load mints the session cookie through Connection')
+    assert.strictEqual(seenByConnection.at(-1), '/?token=sekret', 'Connection saw the internally-supplied token')
+
+    const plain = await get('/', { host: 'virt.tail316328.ts.net:3080', 'x-forwarded-proto': 'http' })
+    assert.strictEqual(plain.status, 401, 'a plain-HTTP ts.net load still needs the token')
+    assert.strictEqual(seenByConnection.at(-1), '/', 'a plain-HTTP load reaches Connection untouched')
+
+    const ipHttps = await get('/', { host: '100.64.0.13:3080', 'x-forwarded-proto': 'https' })
+    assert.strictEqual(ipHttps.status, 401, 'an IP authority over HTTPS still needs the token')
+
+    const wrongToken = await get('/?token=wrong', { host: 'virt.tail316328.ts.net:3080', 'x-forwarded-proto': 'https' })
+    assert.strictEqual(wrongToken.status, 401, 'an explicit wrong token is not quietly replaced')
+    assert.strictEqual(seenByConnection.at(-1), '/?token=wrong', 'an explicit token reaches Connection verbatim')
+
+    const cookied = await get('/', { host: 'virt.tail316328.ts.net:3080', cookie: 'session=ok' })
+    assert.strictEqual(cookied.status, 200, 'a cookie-valid load serves the index')
+    assert.strictEqual(cookied.body, '<html>gui</html>', 'the served index is the fallback document')
+    assert.strictEqual(indexSeen.url, '/index.html', 'the index is fetched through the path the fallback serves it on')
+    assert.strictEqual(indexSeen.host, 'virt.tail316328.ts.net:3080', 'the internal fetch keeps the browser authority so the cookie scope matches')
+    assert.strictEqual(indexSeen.cookie, 'session=ok', 'the internal fetch carries the session cookie')
+  } finally {
+    routeServer.closeAllConnections()
+    indexServer.closeAllConnections()
+    await new Promise<void>((resolve) => { routeServer.close(() => { resolve() }) })
+    await new Promise<void>((resolve) => { indexServer.close(() => { resolve() }) })
+  }
+}

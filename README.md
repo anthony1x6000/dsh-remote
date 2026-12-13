@@ -41,9 +41,11 @@ DSH still binds its loopback listener. The bundle then tests every tailnet URL i
 
 ```
 dsh web: http://127.0.0.1:3080?token=...
-dsh-remote: open: https://machine.tail-scale.ts.net:3080?token=...
+dsh-remote: open: https://machine.tail-scale.ts.net:3080
 dsh-remote: also: https://100.x.y.z:8443?token=...
 ```
+
+An `https://` URL on the machine's `*.ts.net` name needs **no token**: arriving over HTTPS on that name already proves the browser came through the tailnet (trusted certificate, or `tailscale serve` in front), so the first page load exchanges an internally-supplied token for the usual session cookie and later visits just work. IP URLs and plain-HTTP URLs keep their `?token=…`. Set `DSH_REMOTE_TOKENLESS_TSNET=off` to put the token back on every URL.
 
 - `open:` is the URL to use from any tailnet device. Trusted HTTPS wins, then plain HTTP.
 - `also:` is another verified route to the same GUI.
@@ -98,7 +100,10 @@ Set `DSH_REMOTE_TLS=off` to serve plain HTTP only, or
 `DSH_REMOTE_HTTPS_PORT=9443` to move the listener.
 
 The HTTPS listener admits tailnet peers only, exactly like the plain forwarder,
-and the launch token and session cookie still authenticate the browser.
+and the session cookie still authenticates the browser. On a `*.ts.net` name
+the launch token is supplied internally on the first index load instead of
+riding in the URL (see the tokenless note under Install); IP authorities keep
+the token.
 
 The PortableTailscale bridge is not covered: that node terminates the tunnel
 itself and forwards plain HTTP, so a bridged deployment keeps the plain origin
@@ -150,7 +155,7 @@ LAN host with a route to the Tailscale IP could reach the forwarder over
 ethernet; Tailscale's firewall already drops tailnet source addresses that do
 not arrive on `tailscale0`. DSH itself still listens on loopback only.
 
-Admission is unchanged: the launch token and signed session cookie still authenticate every browser, and credential **reads** stay redacted, so stored key values never cross the wire. But a tailnet browser is treated as the operator: anyone holding a working URL can repoint providers and overwrite keys. Treat the printed `dsh-remote` URL as a root credential and keep the tailnet ACL for port 3080 restricted.
+Admission is unchanged for IP and plain-HTTP URLs: the launch token and signed session cookie still authenticate every browser, and credential **reads** stay redacted, so stored key values never cross the wire. The exception is `https://` on this machine's `*.ts.net` name, which needs no token (see above): the tailnet is the admission there, so **any tailnet device's browser** can open it — that is the convenience being bought, and it is also the exposure. Set `DSH_REMOTE_TOKENLESS_TSNET=off` if a per-boot token on those URLs matters more. But a tailnet browser is treated as the operator either way: anyone holding a working URL can repoint providers and overwrite keys. Treat the printed `dsh-remote` URL as a root credential and keep the tailnet ACL for port 3080 restricted.
 
 The forwarder relays to loopback, so DSH sees every connection as coming from the local machine; per-client source addresses are not preserved.
 
@@ -189,4 +194,5 @@ ss -tlnp | grep 3080        # one loopback listener by DSH, one per tailnet addr
 - **The browser warns about the certificate** — no trusted tailnet certificate was available, so a self-signed one is served and announced as `dsh-remote: self-signed: …`. This line only appears when no trusted HTTPS URL answered: front the port with `tailscale serve`, run `sudo tailscale set --operator=$USER` and restart, or point `DSH_REMOTE_TLS_CERT`/`DSH_REMOTE_TLS_KEY` at a real certificate. Either way the line disappears.
 - **Nothing listens on the HTTPS port any more** — intended, when another process already serves the tailnet port over HTTPS. Set `DSH_REMOTE_TLS=off` if you want the plugin never to attempt a certificate at all, or `DSH_REMOTE_HTTPS_PORT` to give it a port of its own.
 - **`dsh-remote: open: …` does not load but `also:` does** — the two routes differ in certificate trust (an IP address is not in the tailnet certificate). Prefer the MagicDNS `open:` line.
+- **A tokenless `https://…ts.net` URL answers 401** — the load did not prove HTTPS on a ts.net name: a bookmark on the IP or plain-HTTP URL, a `tailscale serve` setup that does not forward `x-forwarded-proto`, or `DSH_REMOTE_TOKENLESS_TSNET=off`. Open the printed line as-is, or add the token from the loopback URL DSH prints.
 - **`systemctl status dsh-web` shows plain `http://…` URLs that do not load** — the profile still runs an older copy of the plugin, one from before URLs were verified. `add` keeps the locked commit and bundle code only changes on restart: run `dsh plugin --profile web update dsh-remote`, restart, and the journal tail ends with `dsh-remote: open: https://…`.
