@@ -1074,6 +1074,7 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
   const fakeConnection = {
     authenticatedUrl: (base: string) => `${base}?token=sekret`,
     admit(req: { headers: Record<string, string | string[] | undefined> }) {
+      if (req.headers['sec-fetch-site'] === 'cross-site') return { rejection: 403 }
       return req.headers.cookie === 'session=ok' ? { peer: {} } : { rejection: 401 }
     },
     authorizeIndex(req: { url?: string, headers: Record<string, string | string[] | undefined> }, res: import('node:http').ServerResponse) {
@@ -1142,6 +1143,20 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
     const cookiedHttps = await get('/', { host: 'virt.tail316328.ts.net:3080', cookie: 'session=ok', 'x-forwarded-proto': 'https' })
     assert.strictEqual(cookiedHttps.status, 200, 'an authenticated tokenless HTTPS load serves the index instead of redirecting again')
     assert.strictEqual(seenByConnection.at(-1), '/', 'an authenticated load reaches Connection without another internal token')
+
+    // A browser navigating from another site keeps `Sec-Fetch-Site:
+    // cross-site` across the token redirect. Connection's API trust fence
+    // rejects that even with a valid cookie, but the index auth check does
+    // not, so the rewrite must use the cookie rather than the fence.
+    const crossSiteHttps = await get('/', {
+      host: 'virt.tail316328.ts.net:3080',
+      cookie: 'session=ok',
+      'x-forwarded-proto': 'https',
+      'sec-fetch-site': 'cross-site',
+      'sec-fetch-mode': 'navigate',
+    })
+    assert.strictEqual(crossSiteHttps.status, 200, 'a cross-site navigation with a valid session serves the index')
+    assert.strictEqual(seenByConnection.at(-1), '/', 'a cross-site navigation with a valid session is not re-tokenized')
   } finally {
     routeServer.closeAllConnections()
     indexServer.closeAllConnections()
@@ -1186,7 +1201,14 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
     connection: {
       authenticatedUrl: (base: string) => `${base}?token=sekret`,
       admit(req: { headers: Record<string, string | string[] | undefined> }) {
+        if (req.headers['sec-fetch-site'] === 'cross-site') return { rejection: 403 }
         return req.headers.cookie === 'session=ok' ? { peer: {} } : { rejection: 401 }
+      },
+      authorizeIndex(req: { url?: string, headers: Record<string, string | string[] | undefined> }, res: import('node:http').ServerResponse) {
+        if (req.headers.cookie === 'session=ok') return true
+        res.writeHead(401)
+        res.end()
+        return false
       },
     },
   })
@@ -1203,6 +1225,20 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
       rewrite({ method: 'GET', url: '/', headers: { host: 'virt.tail316328.ts.net:8443', 'x-forwarded-proto': 'https' } }),
       '/?token=sekret',
       'the HTTPS listener still gives an unauthenticated tokenless load the internal token',
+    )
+    assert.strictEqual(
+      rewrite({
+        method: 'GET',
+        url: '/',
+        headers: {
+          host: 'virt.tail316328.ts.net:8443',
+          cookie: 'session=ok',
+          'x-forwarded-proto': 'https',
+          'sec-fetch-site': 'cross-site',
+        },
+      }),
+      undefined,
+      'the HTTPS listener leaves a cross-site navigation with a valid session unrewritten',
     )
   }
   listener()
