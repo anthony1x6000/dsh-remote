@@ -98,6 +98,7 @@ const plugin = await import(pathToFileURL(join(root, entryFile)).href) as {
   tokenlessIndexUrl(options: { method?: string, url?: string, host?: string, forwardedProto?: string | string[], token?: string }): string | undefined
   announcedUrl(url: string, buildUrl: (url: string) => string, env?: NodeJS.ProcessEnv): string
   serveIndexRoute(deps: { getConnection(): unknown, port: number }, req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse): Promise<void>
+  tokenlessIndexRewrite(connection: unknown, req: { method?: string, url?: string, headers: Record<string, string | string[] | undefined> }, forwardedProto?: string | string[]): string | undefined
   notionConfigPath(home?: string): string
   notionInstalled(profileDir?: string, home?: string): boolean
   syncNotionFence(options: {
@@ -117,6 +118,13 @@ const plugin = await import(pathToFileURL(join(root, entryFile)).href) as {
     startPortable(ctx: unknown, options: { bin: string, hostname: string, port: number, extra: string[] }): () => void
     syncNotionFence(options: { authorities: string[], port: number }): 'updated' | 'unchanged' | 'skipped'
     probeUrl(candidate: Candidate): Promise<boolean>
+    incumbentServesHttps(options: {
+      fqdn?: string
+      addresses?: string[]
+      port: number
+      failures?: { address: string, error: Error }[]
+      probe?: (candidate: Candidate) => Promise<boolean>
+    }): Promise<boolean>
   }
 }
 assert.strictEqual(plugin.name, 'dsh-remote', 'plugin name matches the row name')
@@ -1065,6 +1073,9 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
   const seenByConnection: string[] = []
   const fakeConnection = {
     authenticatedUrl: (base: string) => `${base}?token=sekret`,
+    admit(req: { headers: Record<string, string | string[] | undefined> }) {
+      return req.headers.cookie === 'session=ok' ? { peer: {} } : { rejection: 401 }
+    },
     authorizeIndex(req: { url?: string, headers: Record<string, string | string[] | undefined> }, res: import('node:http').ServerResponse) {
       seenByConnection.push(req.url ?? '')
       if ((req.url ?? '').includes('token=sekret')) {
@@ -1123,10 +1134,77 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
     assert.strictEqual(indexSeen.url, '/index.html', 'the index is fetched through the path the fallback serves it on')
     assert.strictEqual(indexSeen.host, 'virt.tail316328.ts.net:3080', 'the internal fetch keeps the browser authority so the cookie scope matches')
     assert.strictEqual(indexSeen.cookie, 'session=ok', 'the internal fetch carries the session cookie')
+
+    // Connection answers the token exchange with 303 `./` even when the
+    // browser already has a valid session, so an authenticated ts.net HTTPS
+    // load must not gain another internal token: that redirected back to `/`
+    // and re-entered this rewrite forever.
+    const cookiedHttps = await get('/', { host: 'virt.tail316328.ts.net:3080', cookie: 'session=ok', 'x-forwarded-proto': 'https' })
+    assert.strictEqual(cookiedHttps.status, 200, 'an authenticated tokenless HTTPS load serves the index instead of redirecting again')
+    assert.strictEqual(seenByConnection.at(-1), '/', 'an authenticated load reaches Connection without another internal token')
   } finally {
     routeServer.closeAllConnections()
     indexServer.closeAllConnections()
     await new Promise<void>((resolve) => { routeServer.close(() => { resolve() }) })
     await new Promise<void>((resolve) => { indexServer.close(() => { resolve() }) })
   }
+}
+
+// --- Tokenless rewrite at the HTTPS listener ---
+// The HTTPS listener rewrites before Connection sees the request, so it needs
+// the same authenticated-load check as the loopback route. Rewriting a
+// cookie-bearing load there would keep handing Connection a token, and its
+// 303 `./` would send the browser back through an endless redirect chain.
+{
+  const savedInternals = {
+    startForwarders: plugin.internals.startForwarders,
+    incumbentServesHttps: plugin.internals.incumbentServesHttps,
+    ensureCertificate: plugin.internals.ensureCertificate,
+    startTlsServers: plugin.internals.startTlsServers,
+    probeUrl: plugin.internals.probeUrl,
+  }
+  let started: (() => void) | undefined
+  const startedPromise = new Promise<void>((resolve) => { started = resolve })
+  const tlsOptions: TlsOptions[] = []
+  plugin.internals.startForwarders = async () => ({ bound: [], failures: [], close() {} })
+  plugin.internals.incumbentServesHttps = async () => false
+  plugin.internals.ensureCertificate = () => ({ cert: 'CERT', key: 'KEY', source: 'self-signed', certFile: '/tmp/c.pem', keyFile: '/tmp/k.pem' })
+  plugin.internals.startTlsServers = async (options) => {
+    tlsOptions.push(options)
+    started?.()
+    return { bound: [], failures: [], close() {} }
+  }
+  plugin.internals.probeUrl = async () => true
+  const connectionRuns: ((ctx: unknown) => void)[] = []
+  const listener = plugin.serveTailnet({
+    inject(_services: string[], run: (ctx: unknown) => void) {
+      connectionRuns.push(run)
+      return () => {}
+    },
+  }, { addresses: ['127.0.0.1'], fqdn: 'virt.tail316328.ts.net', port: 3080, securePort: 8443 })
+  connectionRuns[0]({
+    connection: {
+      authenticatedUrl: (base: string) => `${base}?token=sekret`,
+      admit(req: { headers: Record<string, string | string[] | undefined> }) {
+        return req.headers.cookie === 'session=ok' ? { peer: {} } : { rejection: 401 }
+      },
+    },
+  })
+  await startedPromise
+  const rewrite = tlsOptions[0]?.rewriteUrl
+  assert(typeof rewrite === 'function', 'the ts.net HTTPS listener installs the tokenless rewrite')
+  if (typeof rewrite === 'function') {
+    assert.strictEqual(
+      rewrite({ method: 'GET', url: '/', headers: { host: 'virt.tail316328.ts.net:8443', cookie: 'session=ok', 'x-forwarded-proto': 'https' } }),
+      undefined,
+      'the HTTPS listener leaves an authenticated tokenless load unrewritten',
+    )
+    assert.strictEqual(
+      rewrite({ method: 'GET', url: '/', headers: { host: 'virt.tail316328.ts.net:8443', 'x-forwarded-proto': 'https' } }),
+      '/?token=sekret',
+      'the HTTPS listener still gives an unauthenticated tokenless load the internal token',
+    )
+  }
+  listener()
+  Object.assign(plugin.internals, savedInternals)
 }
