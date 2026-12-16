@@ -21,7 +21,7 @@ interface Manifest {
 }
 
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as Manifest
-assert.strictEqual(manifest.name, 'dsh-remote', 'package name identifies the bundle')
+assert.strictEqual(manifest.name, 'dsh-tailnet', 'package name identifies the bundle')
 const patchRel = manifest.dsh?.bundle?.patch
 assert(typeof patchRel === 'string' && patchRel.length > 0, 'package.json must declare dsh.bundle.patch')
 const patchContent = readFileSync(join(root, patchRel), 'utf8')
@@ -39,7 +39,7 @@ assert.match(patchContent, /trustedHosts: !!js "\[\.\.\.ctx\.webStartup\.trusted
 // The entry-list dialect tags SCALARS: `!!js [...]` would tag a sequence node
 // and fail install validation with `unknown tag`.
 assert(!/!!js\s*\[/u.test(patchContent), '!!js expressions must be quoted scalars, not tagged sequences')
-assert.match(patchContent, /- id: remote-operator\n\s+name: 'dsh-remote'/u, 'patch must insert the remote-operator row')
+assert.match(patchContent, /- id: remote-operator\n\s+name: 'dsh-tailnet'/u, 'patch must insert the remote-operator row')
 
 assert(typeof manifest.main === 'string' && manifest.main.length > 0, 'package.json must declare the plugin entry')
 const entryFile = manifest.main.replace(/^\.\//u, '')
@@ -133,7 +133,7 @@ const plugin = await import(pathToFileURL(join(root, entryFile)).href) as {
     }): Promise<boolean>
   }
 }
-assert.strictEqual(plugin.name, 'dsh-remote', 'plugin name matches the row name')
+assert.strictEqual(plugin.name, 'dsh-tailnet', 'plugin name matches the row name')
 assert(plugin.inject.includes('webServer'), 'plugin activates after the webserver it forwards to')
 
 // --- URL announcement ---
@@ -225,7 +225,7 @@ await announce.announceUrls({
   log: (line) => { announceLines.push(line) },
 })
 assert.deepStrictEqual(announceLines, [
-  'dsh-remote: open: https://good.tail.ts.net:4890/?token=t',
+  'dsh-tailnet: open: https://good.tail.ts.net:4890/?token=t',
 ], 'a trusted URL that answers is the whole announcement: a certificate-warning fallback next to it is only noise')
 
 // Without a trusted URL the self-signed listener is the only way in, so it is
@@ -238,7 +238,7 @@ await announce.announceUrls({
   log: (line) => { fallbackLines.push(line) },
 })
 assert.deepStrictEqual(fallbackLines, [
-  "dsh-remote: self-signed: https://ss.tail.ts.net:8443/?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
+  "dsh-tailnet: self-signed: https://ss.tail.ts.net:8443/?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
 ], 'a self-signed listener with no trusted alternative is still announced, with the fix')
 
 const silentLines: string[] = []
@@ -247,7 +247,7 @@ await announce.announceUrls({
   probe: async () => false,
   log: (line) => { silentLines.push(line) },
 })
-assert.deepStrictEqual(silentLines, ['dsh-remote: none of 1 candidate URL(s) answered; see the listener errors above'], 'an unreachable deployment says so instead of inviting a click')
+assert.deepStrictEqual(silentLines, ['dsh-tailnet: none of 1 candidate URL(s) answered; see the listener errors above'], 'an unreachable deployment says so instead of inviting a click')
 
 // apply() may update another plugin's fence at boot; stub the seam before the
 // first apply() call so a developer's real ~/.dsh/notion.json is never touched.
@@ -548,7 +548,7 @@ assert.strictEqual(
   'the opt-out puts the token back on ts.net HTTPS URLs',
 )
 
-console.log('dsh-remote selfcheck: ok')
+console.log('dsh-tailnet selfcheck: ok')
 
 // The MagicDNS name is an authority and a printed URL, not just the
 // interface addresses: a browser at the FQDN sends that FQDN as Host.
@@ -573,8 +573,8 @@ try {
 }
 assert.deepStrictEqual(withFqdn.provided.get('remoteBind'), { authorities: ['100.92.191.33', 'virt-agentpc.tail316328.ts.net'] }, 'the FQDN is trusted next to the addresses')
 assert.deepStrictEqual(withFqdnLogs.lines, [
-  'dsh-remote: open: http://100.92.191.33:3080/?token=t',
-  'dsh-remote: also: http://virt-agentpc.tail316328.ts.net:3080/?token=t',
+  'dsh-tailnet: open: http://100.92.191.33:3080/?token=t',
+  'dsh-tailnet: also: http://virt-agentpc.tail316328.ts.net:3080/?token=t',
 ], 'the bound address opens, the MagicDNS name is offered as an alternate')
 
 // A host loader is still resolving its plugins when the listeners come up: the
@@ -611,8 +611,8 @@ assert.deepStrictEqual(withFqdnLogs.lines, [
     else process.env.DSH_REMOTE_TLS = savedTls
   }
   assert.deepStrictEqual(waitingLogs.lines, [
-    'dsh-remote: open: http://100.64.0.14:3080/?token=t',
-    'dsh-remote: also: http://virt.tail316328.ts.net:3080/?token=t',
+    'dsh-tailnet: open: http://100.64.0.14:3080/?token=t',
+    'dsh-tailnet: also: http://virt.tail316328.ts.net:3080/?token=t',
   ], 'the URL prints once the loader has settled')
 }
 
@@ -701,7 +701,7 @@ try {
   stopPortable?.()
   printed.restore()
 }
-assert.deepStrictEqual(printed.lines, ['dsh-remote (portable): http://dsh-e2e:3080/?token=t'], 'the tokenized tailnet URL prints on connect')
+assert.deepStrictEqual(printed.lines, ['dsh-tailnet (portable): http://dsh-e2e:3080/?token=t'], 'the tokenized tailnet URL prints on connect')
 
 // --- Plugin fences ---
 // dsh-notion keeps its own loopback fence and compares the browser's exact
@@ -983,10 +983,10 @@ try {
 }
 assert.deepStrictEqual(fenceCalls.map((call) => call.port), [3080, 8443], 'both served ports are trusted in plugin fences')
 assert.deepStrictEqual(secureLogs.lines, [
-  'dsh-remote: open: http://100.64.0.9:3080/?token=t',
-  'dsh-remote: also: http://virt.tail316328.ts.net:3080/?token=t',
-  "dsh-remote: self-signed: https://100.64.0.9:8443/?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
-  "dsh-remote: self-signed: https://virt.tail316328.ts.net:8443 (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
+  'dsh-tailnet: open: http://100.64.0.9:3080/?token=t',
+  'dsh-tailnet: also: http://virt.tail316328.ts.net:3080/?token=t',
+  "dsh-tailnet: self-signed: https://100.64.0.9:8443/?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
+  "dsh-tailnet: self-signed: https://virt.tail316328.ts.net:8443 (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
 ], 'the trusted plain URL opens; the self-signed HTTPS pair is labelled, never offered as the URL to open')
 
 // The incident this announcement exists for: `tailscale serve` already owns the
@@ -1022,8 +1022,8 @@ try {
   servedLogs.restore()
 }
 assert.deepStrictEqual(servedLogs.lines, [
-  'dsh-remote: 3080 is already served over HTTPS by another process; not opening a second HTTPS port',
-  'dsh-remote: open: https://virt.tail316328.ts.net:3080',
+  'dsh-tailnet: 3080 is already served over HTTPS by another process; not opening a second HTTPS port',
+  'dsh-tailnet: open: https://virt.tail316328.ts.net:3080',
 ], 'a port lost to another process yields the live HTTPS URL and one port, never the dead plain one or a second listener')
 assert.strictEqual(secondTlsAsked, false, 'a port already served over HTTPS opens no second HTTPS listener')
 assert.strictEqual(secondCertificateAsked, false, 'and does no certificate work for one')
@@ -1078,8 +1078,8 @@ try {
   if (savedTlsMode === undefined) delete process.env.DSH_REMOTE_TLS
   else process.env.DSH_REMOTE_TLS = savedTlsMode
 }
-assert.deepStrictEqual(frontedLogs.lines, ['dsh-remote: open: https://virt.tail316328.ts.net:3080'], 'a tailnet port fronted over HTTPS is announced as HTTPS even with the second listener off')
-assert.deepStrictEqual(frontedErrors, ['dsh-remote: cannot listen on 100.64.0.12:3080 (listen EADDRINUSE: address already in use 100.64.0.12:3080)'], 'the lost bind is still explained, so the dead plain URL is not a mystery')
+assert.deepStrictEqual(frontedLogs.lines, ['dsh-tailnet: open: https://virt.tail316328.ts.net:3080'], 'a tailnet port fronted over HTTPS is announced as HTTPS even with the second listener off')
+assert.deepStrictEqual(frontedErrors, ['dsh-tailnet: cannot listen on 100.64.0.12:3080 (listen EADDRINUSE: address already in use 100.64.0.12:3080)'], 'the lost bind is still explained, so the dead plain URL is not a mystery')
 assert.strictEqual(tlsAskedWithSecondPortOff, false, 'a disabled HTTPS listener starts no listener')
 assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.port), [3080], 'and trusts only the port it serves')
 

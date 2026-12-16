@@ -1,5 +1,6 @@
 # Tailnet access bundle for DeepSeek Harness (dsh web).
 # Install: dsh plugin --profile web add "github:anthony1x6000/dsh-remote#main"
+# (the repository stays dsh-remote; the package name is dsh-tailnet)
 #
 # DSH rejects wildcard binds, so this bundle leaves the webserver row on its
 # loopback default and forwards the machine's Tailscale address(es) to it over
@@ -20,4 +21,4 @@
 # browser can edit models and API keys. See lib/index.js.
 - insert:
     - id: remote-operator
-      name: 'dsh-remote'
+      name: 'dsh-tailnet'
