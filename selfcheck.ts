@@ -2,7 +2,7 @@ import assert from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { X509Certificate } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { createServer as createHttpServer, request as httpRequest } from 'node:http'
+import { createServer as createHttpServer } from 'node:http'
 import { connect } from 'node:net'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -82,6 +82,13 @@ interface CandidateOptions {
   cert?: string
 }
 
+/** Incoming request facts the tokenless middleware reads and rewrites. */
+type RequestFacts = {
+  method?: string
+  url?: string
+  headers: Record<string, string | string[] | undefined>
+}
+
 const plugin = await import(pathToFileURL(join(root, entryFile)).href) as {
   name: string
   inject: string[]
@@ -97,8 +104,7 @@ const plugin = await import(pathToFileURL(join(root, entryFile)).href) as {
   tokenlessEnabled(env?: NodeJS.ProcessEnv): boolean
   tokenlessIndexUrl(options: { method?: string, url?: string, host?: string, forwardedProto?: string | string[], token?: string }): string | undefined
   announcedUrl(url: string, buildUrl: (url: string) => string, env?: NodeJS.ProcessEnv): string
-  serveIndexRoute(deps: { getConnection(): unknown, port: number }, req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse): Promise<void>
-  tokenlessIndexRewrite(connection: unknown, req: { method?: string, url?: string, headers: Record<string, string | string[] | undefined> }, forwardedProto?: string | string[]): string | undefined
+  tokenlessIndexRewrite(ctx: unknown, connection: unknown, req: RequestFacts, forwardedProto?: string | string[]): string | undefined
   notionConfigPath(home?: string): string
   notionInstalled(profileDir?: string, home?: string): boolean
   syncNotionFence(options: {
@@ -262,12 +268,48 @@ assert.deepStrictEqual(plugin.tailscaleIPv4({
   ],
 }), ['100.92.191.33'], 'only tailscale IPv4 rows are forwarded')
 
-/** Minimal host context: capture index-inject listeners, provide, and effects. */
+/** Fail a test that never reaches its awaited event instead of hanging the run. */
+async function deadline<T>(promise: Promise<T>, label: string, ms = 10000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => { reject(new Error(`selfcheck: timed out waiting for ${label}`)) }, ms)
+  })
+  try {
+    return await Promise.race([promise, expired])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/** Capture console.log lines until `count` arrive, so announcements settle without polling. */
+function captureLogs(count: number) {
+  const lines: string[] = []
+  const original = console.log
+  let resolve: (() => void) | undefined
+  const done = new Promise<void>((doneResolve) => { resolve = doneResolve })
+  console.log = (line: string) => {
+    lines.push(line)
+    if (lines.length >= count) resolve?.()
+  }
+  return {
+    lines,
+    done,
+    restore() { console.log = original },
+  }
+}
+
+/** Minimal host context: capture listeners, services, and effects. */
 function fakeContext(
   addresses: string[],
   forwards: { bound?: { address: string, port: number }[], failures?: { address: string, error: Error }[] } = {},
+  options: {
+    connection?: unknown
+    loader?: { await(): Promise<unknown> }
+    token?: string
+  } = {},
 ) {
   plugin.internals.tailscaleIPv4 = () => addresses
+  plugin.internals.tailscaleFqdn = () => ''
   // The forwarder has its own end-to-end case above; the apply cases only
   // assert the table, the provided authorities, and the verified URLs.
   plugin.internals.startForwarders = async () => ({ bound: [], failures: [], close() {}, ...forwards })
@@ -278,13 +320,21 @@ function fakeContext(
   // A URL check is a live request; the apply cases only assert what the plugin
   // does with a verified answer.
   plugin.internals.probeUrl = async () => true
-  const listeners: ((table: unknown[]) => void)[] = []
+  const indexListeners: ((table: unknown[]) => void)[] = []
+  const requestListeners: {
+    run: (request: RequestFacts, next: () => Promise<void>) => Promise<void>
+    options?: { prepend?: boolean }
+  }[] = []
   const provided = new Map<string, unknown>()
   const routes: { kind: string, path: string, handler: unknown }[] = []
+  const effects: (() => void)[] = []
+  let entryUrlCalls = 0
+  let connection = options.connection
   const ctx = {
     webServer: {
       host: '127.0.0.1',
       port: 3080,
+      protocol: 'http:',
       register(route2: { kind: string, path: string, handler: unknown }) {
         routes.push(route2)
         return () => {}
@@ -293,23 +343,44 @@ function fakeContext(
     provide(name: string, value: unknown) {
       provided.set(name, value)
     },
-    on(_event: string, listener: (table: unknown[]) => void) {
-      listeners.push(listener)
+    on(event: string, listener: (...args: any[]) => void, listenerOptions?: { prepend?: boolean }) {
+      if (event === 'webserver/request') {
+        requestListeners.push({ run: listener as (request: RequestFacts, next: () => Promise<void>) => Promise<void>, options: listenerOptions })
+      } else if (event === 'webserver/index-inject') {
+        indexListeners.push(listener as (table: unknown[]) => void)
+      }
       return () => {}
     },
     effect(run: () => unknown) {
-      return run()
+      const disposer = run()
+      if (typeof disposer === 'function') effects.push(disposer)
+      return disposer
     },
-    inject(_services: string[], _run: (ctx: unknown) => void) {
-      return () => {}
+    get(service: string) {
+      if (service === 'connection') return connection
+      if (service === 'loader') return options.loader === undefined ? undefined : { await: () => options.loader!.await() }
+      return undefined
+    },
+    emit(_thisArg: unknown, event: string, ...args: unknown[]) {
+      if (event !== 'webserver/entry-url') throw new Error(`unexpected event ${event}`)
+      entryUrlCalls += 1
+      const url = new URL(args[0] as string)
+      url.searchParams.set('token', options.token ?? 't')
+      ;(args[1] as { label?: string, url: string, open?: boolean }[]).push({ label: 'dsh web', url: url.href, open: true })
     },
   }
   return {
     ctx,
     routes,
     provided,
-    emit(table: unknown[]) {
-      for (const listener of listeners) listener(table)
+    requestListeners,
+    get entryUrlCalls() { return entryUrlCalls },
+    setConnection(next: unknown) { connection = next },
+    emitIndex(table: unknown[]) {
+      for (const listener of indexListeners) listener(table)
+    },
+    dispose() {
+      for (const effect of effects.splice(0)) effect()
     },
   }
 }
@@ -393,7 +464,7 @@ assert.deepStrictEqual(fenceCalls.slice(-2), [
   { authorities: ['100.64.0.7'], port: 8443 },
 ], 'the tailnet boot syncs both served ports into the plugin fence')
 const rows: unknown[] = []
-tailnet.emit(rows)
+tailnet.emitIndex(rows)
 // A tailnet browser is the operator: the page must be told it owns the Host,
 // which is what unlocks host-persisted settings and credential writes.
 assert.deepStrictEqual(rows, [{ kind: 'global', name: '__DSH_TRANSPORT__', value: { ownsHost: true } }], 'a tailnet address admits remote operators')
@@ -401,7 +472,7 @@ assert.deepStrictEqual(rows, [{ kind: 'global', name: '__DSH_TRANSPORT__', value
 const offline = fakeContext([])
 plugin.apply(offline.ctx as never)
 const noRows: unknown[] = []
-offline.emit(noRows)
+offline.emitIndex(noRows)
 assert.deepStrictEqual(noRows, [], 'without a tailnet address nothing is injected')
 assert.deepStrictEqual(offline.provided.get('remoteBind'), { authorities: [] }, 'an empty authority list keeps the fence closed')
 
@@ -490,33 +561,58 @@ assert.strictEqual(fqdnPlugin.parseTailscaleFqdn('{}'), '', 'a missing self yiel
 const withFqdn = fakeContext(['100.92.191.33'], { bound: [{ address: '100.92.191.33', port: 3080 }] })
 const realTailscaleFqdn = plugin.internals.tailscaleFqdn
 plugin.internals.tailscaleFqdn = () => 'virt-agentpc.tail316328.ts.net'
-const urlsPrinted: string[] = []
-const realInjectLog = console.log
-let urlRun: ((ctx: unknown) => void) | undefined
-const withFqdnCtx = {
-  ...withFqdn.ctx,
-  inject(_services: string[], run: (ctx: unknown) => void) {
-    urlRun = run
-    return () => {}
-  },
-}
+const withFqdnLogs = captureLogs(2)
 try {
-  console.log = (line: string) => { urlsPrinted.push(line) }
-  plugin.apply(withFqdnCtx as never)
-  // The announcement runs after the listeners settle and after the connection
-  // service resolves, so the fake drives both halves explicitly.
-  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
-  urlRun?.({ connection: { authenticatedUrl: (base: string) => `${base}?token=t` } })
-  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
+  plugin.apply(withFqdn.ctx as never)
+  await deadline(withFqdnLogs.done, 'the tokenized MagicDNS announcement')
 } finally {
-  console.log = realInjectLog
+  withFqdnLogs.restore()
   plugin.internals.tailscaleFqdn = realTailscaleFqdn
 }
 assert.deepStrictEqual(withFqdn.provided.get('remoteBind'), { authorities: ['100.92.191.33', 'virt-agentpc.tail316328.ts.net'] }, 'the FQDN is trusted next to the addresses')
-assert.deepStrictEqual(urlsPrinted, [
-  'dsh-remote: open: http://100.92.191.33:3080?token=t',
-  'dsh-remote: also: http://virt-agentpc.tail316328.ts.net:3080?token=t',
+assert.deepStrictEqual(withFqdnLogs.lines, [
+  'dsh-remote: open: http://100.92.191.33:3080/?token=t',
+  'dsh-remote: also: http://virt-agentpc.tail316328.ts.net:3080/?token=t',
 ], 'the bound address opens, the MagicDNS name is offered as an alternate')
+
+// A host loader is still resolving its plugins when the listeners come up: the
+// announcement must wait for it before asking for a signed entry URL, or the
+// token provider may not have registered its `webserver/entry-url` listener.
+{
+  let loaderAskedResolve: (() => void) | undefined
+  const loaderAsked = new Promise<void>((resolve) => { loaderAskedResolve = resolve })
+  let releaseLoader: (() => void) | undefined
+  const loaderGate = new Promise<void>((resolve) => { releaseLoader = resolve })
+  const waiting = fakeContext(['100.64.0.14'], { bound: [{ address: '100.64.0.14', port: 3080 }] }, {
+    loader: {
+      await() {
+        loaderAskedResolve?.()
+        return loaderGate
+      },
+    },
+  })
+  const savedWaitingFqdn = plugin.internals.tailscaleFqdn
+  plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
+  const waitingLogs = captureLogs(2)
+  const savedTls = process.env.DSH_REMOTE_TLS
+  process.env.DSH_REMOTE_TLS = 'off'
+  try {
+    plugin.apply(waiting.ctx as never)
+    await deadline(loaderAsked, 'the announcement to consult the loader')
+    assert.deepStrictEqual(waitingLogs.lines, [], 'no URL prints before the loader settles')
+    releaseLoader?.()
+    await deadline(waitingLogs.done, 'the post-loader announcement')
+  } finally {
+    waitingLogs.restore()
+    plugin.internals.tailscaleFqdn = savedWaitingFqdn
+    if (savedTls === undefined) delete process.env.DSH_REMOTE_TLS
+    else process.env.DSH_REMOTE_TLS = savedTls
+  }
+  assert.deepStrictEqual(waitingLogs.lines, [
+    'dsh-remote: open: http://100.64.0.14:3080/?token=t',
+    'dsh-remote: also: http://virt.tail316328.ts.net:3080/?token=t',
+  ], 'the URL prints once the loader has settled')
+}
 
 // --- Portable bridge (no Tailscale interface on the machine) ---
 
@@ -545,7 +641,7 @@ delete process.env.DSH_REMOTE_PORTABLE_BIN
 plugin.apply(bare.ctx as never)
 assert.deepStrictEqual(bare.provided.get('remoteBind'), { authorities: [] }, 'without a bridge binary the fence stays closed')
 const bareRows: unknown[] = []
-bare.emit(bareRows)
+bare.emitIndex(bareRows)
 assert.deepStrictEqual(bareRows, [], 'without a bridge binary nothing is injected')
 if (savedBin !== undefined) process.env.DSH_REMOTE_PORTABLE_BIN = savedBin
 
@@ -572,7 +668,7 @@ try {
 assert.deepStrictEqual(bridged.provided.get('remoteBind'), { authorities: ['dsh-e2e'] }, 'the tailnet name is the fence authority')
 assert.deepStrictEqual(fenceCalls.at(-1), { authorities: ['dsh-e2e'], port: 3080 }, 'the portable bridge syncs its tailnet name into the plugin fence')
 const bridgedRows: unknown[] = []
-bridged.emit(bridgedRows)
+bridged.emitIndex(bridgedRows)
 assert.deepStrictEqual(bridgedRows, [{ kind: 'global', name: '__DSH_TRANSPORT__', value: { ownsHost: true } }], 'a portable browser is admitted as the operator')
 assert.deepStrictEqual(spawnCalls, [{ bin: '/opt/PortableTailscale', hostname: 'dsh-e2e', port: 3080, extra: ['--control-url', 'http://127.0.0.1:1'] }], 'the bridge spawns with the port bridged and extra args')
 
@@ -581,29 +677,29 @@ assert.deepStrictEqual(spawnCalls, [{ bin: '/opt/PortableTailscale', hostname: '
 plugin.internals.startPortable = realStartPortable
 const fakePortable = '/tmp/dsh-remote-fake-portable.sh'
 writeFileSync(fakePortable, '#!/bin/sh\necho \'{"event":"connected"}\'\nexec sleep 300\n', { mode: 0o755 })
-const printed: string[] = []
-const originalLog = console.log
-const injected: { services: string[], run(ctx: unknown): void }[] = []
+const printed = captureLogs(1)
 const portableCtx = {
-  inject(services: string[], run: (ctx: unknown) => void) {
-    injected.push({ services, run })
-    return () => {}
+  webServer: {},
+  get(service: string) {
+    if (service === 'loader') return { await: async () => undefined }
+    return undefined
+  },
+  emit(_thisArg: unknown, event: string, ...args: unknown[]) {
+    if (event !== 'webserver/entry-url') throw new Error(`unexpected event ${event}`)
+    const url = new URL(args[0] as string)
+    url.searchParams.set('token', 't')
+    ;(args[1] as { label?: string, url: string, open?: boolean }[]).push({ label: 'dsh web', url: url.href, open: true })
   },
 }
-console.log = (line: string) => { printed.push(line) }
+let stopPortable: (() => void) | undefined
 try {
-  const stop = plugin.internals.startPortable(portableCtx, { bin: fakePortable, hostname: 'dsh-e2e', port: 3080 })
-  await new Promise<void>((resolve) => { setTimeout(resolve, 500) })
-  stop()
-  assert.strictEqual(injected.length, 1, 'the connected event asks for the connection service')
-  // The URL prints when the connection service resolves, which the fake ctx
-  // models by running the injected callback directly — still under the log
-  // capture, or the print escapes the assertion.
-  injected[0].run({ connection: { authenticatedUrl: (base: string) => `${base}?token=t` } })
+  stopPortable = plugin.internals.startPortable(portableCtx, { bin: fakePortable, hostname: 'dsh-e2e', port: 3080 })
+  await deadline(printed.done, 'the portable tailnet URL')
 } finally {
-  console.log = originalLog
+  stopPortable?.()
+  printed.restore()
 }
-assert.deepStrictEqual(printed, ['dsh-remote (portable): http://dsh-e2e:3080?token=t'], 'the tokenized tailnet URL prints on connect')
+assert.deepStrictEqual(printed.lines, ['dsh-remote (portable): http://dsh-e2e:3080/?token=t'], 'the tokenized tailnet URL prints on connect')
 
 // --- Plugin fences ---
 // dsh-notion keeps its own loopback fence and compares the browser's exact
@@ -875,31 +971,19 @@ const secureContext = fakeContext(['100.64.0.9'], { bound: [{ address: '100.64.0
 plugin.internals.startTlsServers = async () => ({ bound: [{ address: '100.64.0.9', port: 8443 }], failures: [], close() {} })
 const realFqdn = plugin.internals.tailscaleFqdn
 plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
-const secureUrls: string[] = []
-const secureRuns: ((ctx: unknown) => void)[] = []
-const secureConfig = {
-  ...secureContext.ctx,
-  inject(_services: string[], run2: (ctx: unknown) => void) {
-    secureRuns.push(run2)
-    return () => {}
-  },
-}
-const savedSecureLog = console.log
+const secureLogs = captureLogs(4)
 try {
-  console.log = (line: string) => { secureUrls.push(line) }
-  plugin.apply(secureConfig as never)
-  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
-  for (const run2 of secureRuns) run2({ connection: { authenticatedUrl: (base: string) => `${base}?token=t` } })
-  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
+  plugin.apply(secureContext.ctx as never)
+  await deadline(secureLogs.done, 'the mixed HTTP/HTTPS announcement')
 } finally {
-  console.log = savedSecureLog
+  secureLogs.restore()
   plugin.internals.tailscaleFqdn = realFqdn
 }
 assert.deepStrictEqual(fenceCalls.map((call) => call.port), [3080, 8443], 'both served ports are trusted in plugin fences')
-assert.deepStrictEqual(secureUrls, [
-  'dsh-remote: open: http://100.64.0.9:3080?token=t',
-  'dsh-remote: also: http://virt.tail316328.ts.net:3080?token=t',
-  "dsh-remote: self-signed: https://100.64.0.9:8443?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
+assert.deepStrictEqual(secureLogs.lines, [
+  'dsh-remote: open: http://100.64.0.9:3080/?token=t',
+  'dsh-remote: also: http://virt.tail316328.ts.net:3080/?token=t',
+  "dsh-remote: self-signed: https://100.64.0.9:8443/?token=t (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
   "dsh-remote: self-signed: https://virt.tail316328.ts.net:8443 (the browser will warn; run 'sudo tailscale set --operator=$USER' for a trusted certificate)",
 ], 'the trusted plain URL opens; the self-signed HTTPS pair is labelled, never offered as the URL to open')
 
@@ -928,26 +1012,14 @@ plugin.internals.ensureCertificate = () => {
   secondCertificateAsked = true
   return { cert: 'CERT', key: 'KEY', source: 'self-signed', certFile: '/tmp/c.pem', keyFile: '/tmp/k.pem' }
 }
-const servedUrls: string[] = []
-const servedRuns: ((ctx: unknown) => void)[] = []
-const servedConfig = {
-  ...served.ctx,
-  inject(_services: string[], run3: (ctx: unknown) => void) {
-    servedRuns.push(run3)
-    return () => {}
-  },
-}
-const savedServedLog = console.log
+const servedLogs = captureLogs(2)
 try {
-  console.log = (line: string) => { servedUrls.push(line) }
-  plugin.apply(servedConfig as never)
-  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
-  for (const run3 of servedRuns) run3({ connection: { authenticatedUrl: (base: string) => `${base}?token=t` } })
-  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
+  plugin.apply(served.ctx as never)
+  await deadline(servedLogs.done, 'the incumbent-HTTPS announcement')
 } finally {
-  console.log = savedServedLog
+  servedLogs.restore()
 }
-assert.deepStrictEqual(servedUrls, [
+assert.deepStrictEqual(servedLogs.lines, [
   'dsh-remote: 3080 is already served over HTTPS by another process; not opening a second HTTPS port',
   'dsh-remote: open: https://virt.tail316328.ts.net:3080',
 ], 'a port lost to another process yields the live HTTPS URL and one port, never the dead plain one or a second listener')
@@ -990,59 +1062,130 @@ plugin.internals.startTlsServers = async () => {
   return { bound: [], failures: [], close() {} }
 }
 const frontedFenceCalls = fenceCalls.length
-const frontedLines: string[] = []
 const frontedErrors: string[] = []
-const frontedRuns: ((ctx: unknown) => void)[] = []
-const frontedConfig = {
-  ...fronted.ctx,
-  inject(_services: string[], run4: (ctx: unknown) => void) {
-    frontedRuns.push(run4)
-    return () => {}
-  },
-}
-const savedFrontedLog = console.log
+const frontedLogs = captureLogs(1)
 const savedFrontedError = console.error
 process.env.DSH_REMOTE_TLS = 'off'
 try {
-  console.log = (line: string) => { frontedLines.push(line) }
   console.error = (line: string) => { frontedErrors.push(line) }
-  plugin.apply(frontedConfig as never)
-  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
-  for (const run4 of frontedRuns) run4({ connection: { authenticatedUrl: (base: string) => `${base}?token=t` } })
-  await new Promise<void>((resolve) => { setTimeout(resolve, 100) })
+  plugin.apply(fronted.ctx as never)
+  await deadline(frontedLogs.done, 'the fronted-HTTPS announcement')
 } finally {
-  console.log = savedFrontedLog
+  frontedLogs.restore()
   console.error = savedFrontedError
   if (savedTlsMode === undefined) delete process.env.DSH_REMOTE_TLS
   else process.env.DSH_REMOTE_TLS = savedTlsMode
 }
-assert.deepStrictEqual(frontedLines, ['dsh-remote: open: https://virt.tail316328.ts.net:3080'], 'a tailnet port fronted over HTTPS is announced as HTTPS even with the second listener off')
+assert.deepStrictEqual(frontedLogs.lines, ['dsh-remote: open: https://virt.tail316328.ts.net:3080'], 'a tailnet port fronted over HTTPS is announced as HTTPS even with the second listener off')
 assert.deepStrictEqual(frontedErrors, ['dsh-remote: cannot listen on 100.64.0.12:3080 (listen EADDRINUSE: address already in use 100.64.0.12:3080)'], 'the lost bind is still explained, so the dead plain URL is not a mystery')
 assert.strictEqual(tlsAskedWithSecondPortOff, false, 'a disabled HTTPS listener starts no listener')
 assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.port), [3080], 'and trusts only the port it serves')
 
-// --- Tokenless index route (the `tailscale serve` front door) ---
+// --- Tokenless index rewrite (the `tailscale serve` front door) ---
 // Serve terminates TLS itself and forwards plain HTTP to the loopback
-// listener, so no dsh-remote listener ever sees that traffic. The plugin
-// therefore claims the exact `/` route: a tokenless load that arrived over
-// HTTPS on a ts.net name (serve's `x-forwarded-proto`) is handed to
-// Connection with the launch token attached, minting the usual cookie;
-// every other load is delegated untouched, and a cookie-valid load is
-// served the index through the fallback's own `/index.html` path.
+// listener, so no dsh-remote listener ever sees that traffic. DSH 0.3.0
+// publishes signed entry URLs through `webserver/entry-url` and runs
+// `webserver/request` middleware before route matching; dsh-remote prepends a
+// rewrite that attaches the launch token to a tokenless ts.net HTTPS root
+// load, so the host authentication plugin mints the session cookie. Every
+// other load is untouched, and a cookie-valid load is not re-tokenized.
 {
-  const routed = fakeContext(['100.64.0.13'])
+  const sessionConnection = {
+    authentication: {
+      authenticate(request: { headers: Record<string, string | string[] | undefined> }) {
+        return request.headers.cookie === 'session=ok' ? { peer: { id: 'browser' } } : { rejection: 401 }
+      },
+    },
+  }
   const savedFqdn = plugin.internals.tailscaleFqdn
+  const routed = fakeContext(['100.64.0.13'], {}, { connection: sessionConnection })
   plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
   try {
     plugin.apply(routed.ctx as never)
   } finally {
     plugin.internals.tailscaleFqdn = savedFqdn
   }
-  assert.deepStrictEqual(routed.routes.map((route) => [route.kind, route.path]), [['exact', '/']], 'a ts.net node claims the index route for tokenless HTTPS loads')
+  assert.deepStrictEqual(routed.routes, [], 'the plugin no longer claims the exact index route')
+  assert.strictEqual(routed.requestListeners.length, 1, 'a ts.net node installs one tokenless rewrite')
+  assert.strictEqual(routed.requestListeners[0]?.options?.prepend, true, 'the rewrite runs before the host authentication middleware')
+  const rewrite = routed.requestListeners[0]?.run
+  assert(typeof rewrite === 'function')
+  if (typeof rewrite !== 'function') throw new Error('the tokenless rewrite is missing')
+
+  const host = 'virt.tail316328.ts.net:3080'
+  const request = (headers: Record<string, string | string[] | undefined>, overrides: Partial<RequestFacts> = {}): RequestFacts => ({
+    method: 'GET',
+    url: '/',
+    ...overrides,
+    headers,
+  })
+  const run = async (req: RequestFacts) => {
+    let nextUrl: string | undefined
+    await rewrite(req, async () => { nextUrl = req.url })
+    return nextUrl
+  }
+
+  const beforeToken = routed.entryUrlCalls
+  assert.strictEqual(
+    await run(request({ host, 'x-forwarded-proto': 'https' })),
+    '/?token=t',
+    'a tokenless ts.net HTTPS root load gains the launch token and continues to the token exchange',
+  )
+  assert.strictEqual(routed.entryUrlCalls, beforeToken + 1, 'the launch token comes from the entry URL contributor')
+  const afterToken = routed.entryUrlCalls
+
+  assert.strictEqual(
+    await run(request({ host, 'x-forwarded-proto': 'https', cookie: 'session=ok' })),
+    '/',
+    'a valid browser session is not re-tokenized',
+  )
+  assert.strictEqual(routed.entryUrlCalls, afterToken, 'a live session needs no launch token')
+
+  // DSH 0.3.0's source policy rejects a cross-site navigation; the rewrite
+  // still must not re-tokenize it, or redirecting back to `/` would loop.
+  assert.strictEqual(
+    await run(request(
+      { host, 'x-forwarded-proto': 'https', cookie: 'session=ok', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate' },
+    )),
+    '/',
+    'a cross-site navigation with a valid session is not re-tokenized',
+  )
+
+  assert.strictEqual(
+    await run(request({ host, 'x-forwarded-proto': 'http' })),
+    '/',
+    'a plain-HTTP ts.net load still needs the token',
+  )
+  assert.strictEqual(
+    await run(request({ host: '100.64.0.13:3080', 'x-forwarded-proto': 'https' })),
+    '/',
+    'an IP authority over HTTPS still needs the token',
+  )
+  assert.strictEqual(
+    await run(request({ host, 'x-forwarded-proto': 'https' }, { url: '/?token=wrong' })),
+    '/?token=wrong',
+    'an explicit token is not quietly replaced',
+  )
+  assert.strictEqual(
+    await run(request({ host, 'x-forwarded-proto': 'https' }, { url: '/api' })),
+    '/api',
+    'only the root index load is rewritten',
+  )
+  assert.strictEqual(
+    await run(request({ host, 'x-forwarded-proto': 'https' }, { method: 'POST' })),
+    '/',
+    'only a GET exchange is rewritten',
+  )
+  assert.strictEqual(
+    await run(request({ host })),
+    '/',
+    'a missing forwarded proto proves nothing',
+  )
+  assert.strictEqual(routed.entryUrlCalls, afterToken, 'non-qualifying loads never resolve a token')
 
   const savedTokenless = process.env.DSH_REMOTE_TOKENLESS_TSNET
   process.env.DSH_REMOTE_TOKENLESS_TSNET = 'off'
-  const optedOut = fakeContext(['100.64.0.13'])
+  const optedOut = fakeContext(['100.64.0.13'], {}, { connection: sessionConnection })
   plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
   try {
     plugin.apply(optedOut.ctx as never)
@@ -1052,124 +1195,42 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
     else process.env.DSH_REMOTE_TOKENLESS_TSNET = savedTokenless
   }
   assert.deepStrictEqual(optedOut.routes, [], 'the opt-out claims no index route')
+  assert.deepStrictEqual(optedOut.requestListeners, [], 'the opt-out installs no tokenless rewrite')
 
-  const indexSeen: { url?: string, host?: string | string[], cookie?: string | string[] } = {}
-  const indexServer = createHttpServer((req, res) => {
-    indexSeen.url = req.url
-    indexSeen.host = req.headers.host
-    indexSeen.cookie = req.headers.cookie
-    res.writeHead(200, { 'content-type': 'text/html' })
-    res.end('<html>gui</html>')
-  })
-  await new Promise<void>((resolve, reject) => {
-    indexServer.once('error', reject)
-    indexServer.listen(0, '127.0.0.1', resolve)
-  })
-  const indexAddress = indexServer.address()
-  const indexPort = typeof indexAddress === 'object' && indexAddress !== null ? indexAddress.port : 0
-
-  // Stand-in with Connection's authorizeIndex contract: a correct token
-  // mints (303), a valid cookie serves (true), anything else is a 401.
-  const seenByConnection: string[] = []
-  const fakeConnection = {
-    authenticatedUrl: (base: string) => `${base}?token=sekret`,
-    admit(req: { headers: Record<string, string | string[] | undefined> }) {
-      if (req.headers['sec-fetch-site'] === 'cross-site') return { rejection: 403 }
-      return req.headers.cookie === 'session=ok' ? { peer: {} } : { rejection: 401 }
-    },
-    authorizeIndex(req: { url?: string, headers: Record<string, string | string[] | undefined> }, res: import('node:http').ServerResponse) {
-      seenByConnection.push(req.url ?? '')
-      if ((req.url ?? '').includes('token=sekret')) {
-        res.writeHead(303, { location: './', 'set-cookie': 'session=ok' })
-        res.end()
-        return false
-      }
-      if ((req.url ?? '').includes('token=')) {
-        res.writeHead(401)
-        res.end('bad token')
-        return false
-      }
-      if (req.headers.cookie === 'session=ok') return true
-      res.writeHead(401)
-      res.end('unauthorized')
-      return false
-    },
-  }
-  const routeServer = createHttpServer((req, res) => {
-    void plugin.serveIndexRoute({ getConnection: () => fakeConnection, port: indexPort }, req, res)
-  })
-  await new Promise<void>((resolve, reject) => {
-    routeServer.once('error', reject)
-    routeServer.listen(0, '127.0.0.1', resolve)
-  })
-  const routeAddress = routeServer.address()
-  const routePort = typeof routeAddress === 'object' && routeAddress !== null ? routeAddress.port : 0
-  const get = (path: string, headers: Record<string, string>) => new Promise<{ status: number, body: string }>((resolve, reject) => {
-    const client = httpRequest({ host: '127.0.0.1', port: routePort, path, headers }, (response) => {
-      const chunks: Buffer[] = []
-      response.on('data', (chunk: Buffer) => { chunks.push(chunk) })
-      response.once('end', () => { resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }) })
-    })
-    client.once('error', reject)
-    client.end()
-  })
+  const nonTs = fakeContext(['100.64.0.13'], {}, { connection: sessionConnection })
+  plugin.internals.tailscaleFqdn = () => 'virt.example.com'
   try {
-    const minted = await get('/', { host: 'virt.tail316328.ts.net:3080', 'x-forwarded-proto': 'https' })
-    assert.strictEqual(minted.status, 303, 'a tokenless ts.net HTTPS load mints the session cookie through Connection')
-    assert.strictEqual(seenByConnection.at(-1), '/?token=sekret', 'Connection saw the internally-supplied token')
-
-    const plain = await get('/', { host: 'virt.tail316328.ts.net:3080', 'x-forwarded-proto': 'http' })
-    assert.strictEqual(plain.status, 401, 'a plain-HTTP ts.net load still needs the token')
-    assert.strictEqual(seenByConnection.at(-1), '/', 'a plain-HTTP load reaches Connection untouched')
-
-    const ipHttps = await get('/', { host: '100.64.0.13:3080', 'x-forwarded-proto': 'https' })
-    assert.strictEqual(ipHttps.status, 401, 'an IP authority over HTTPS still needs the token')
-
-    const wrongToken = await get('/?token=wrong', { host: 'virt.tail316328.ts.net:3080', 'x-forwarded-proto': 'https' })
-    assert.strictEqual(wrongToken.status, 401, 'an explicit wrong token is not quietly replaced')
-    assert.strictEqual(seenByConnection.at(-1), '/?token=wrong', 'an explicit token reaches Connection verbatim')
-
-    const cookied = await get('/', { host: 'virt.tail316328.ts.net:3080', cookie: 'session=ok' })
-    assert.strictEqual(cookied.status, 200, 'a cookie-valid load serves the index')
-    assert.strictEqual(cookied.body, '<html>gui</html>', 'the served index is the fallback document')
-    assert.strictEqual(indexSeen.url, '/index.html', 'the index is fetched through the path the fallback serves it on')
-    assert.strictEqual(indexSeen.host, 'virt.tail316328.ts.net:3080', 'the internal fetch keeps the browser authority so the cookie scope matches')
-    assert.strictEqual(indexSeen.cookie, 'session=ok', 'the internal fetch carries the session cookie')
-
-    // Connection answers the token exchange with 303 `./` even when the
-    // browser already has a valid session, so an authenticated ts.net HTTPS
-    // load must not gain another internal token: that redirected back to `/`
-    // and re-entered this rewrite forever.
-    const cookiedHttps = await get('/', { host: 'virt.tail316328.ts.net:3080', cookie: 'session=ok', 'x-forwarded-proto': 'https' })
-    assert.strictEqual(cookiedHttps.status, 200, 'an authenticated tokenless HTTPS load serves the index instead of redirecting again')
-    assert.strictEqual(seenByConnection.at(-1), '/', 'an authenticated load reaches Connection without another internal token')
-
-    // A browser navigating from another site keeps `Sec-Fetch-Site:
-    // cross-site` across the token redirect. Connection's API trust fence
-    // rejects that even with a valid cookie, but the index auth check does
-    // not, so the rewrite must use the cookie rather than the fence.
-    const crossSiteHttps = await get('/', {
-      host: 'virt.tail316328.ts.net:3080',
-      cookie: 'session=ok',
-      'x-forwarded-proto': 'https',
-      'sec-fetch-site': 'cross-site',
-      'sec-fetch-mode': 'navigate',
-    })
-    assert.strictEqual(crossSiteHttps.status, 200, 'a cross-site navigation with a valid session serves the index')
-    assert.strictEqual(seenByConnection.at(-1), '/', 'a cross-site navigation with a valid session is not re-tokenized')
+    plugin.apply(nonTs.ctx as never)
   } finally {
-    routeServer.closeAllConnections()
-    indexServer.closeAllConnections()
-    await new Promise<void>((resolve) => { routeServer.close(() => { resolve() }) })
-    await new Promise<void>((resolve) => { indexServer.close(() => { resolve() }) })
+    plugin.internals.tailscaleFqdn = savedFqdn
   }
+  assert.deepStrictEqual(nonTs.requestListeners, [], 'only a *.ts.net node installs the rewrite')
+
+  // The legacy Connection seam is still read when a host has not moved to the
+  // entry-url/webServer middleware shape yet.
+  const legacy = {
+    authenticatedUrl: (base: string) => `${base}?token=sekret`,
+    authorizeIndex: (req: { headers: Record<string, string | string[] | undefined> }) => req.headers.cookie === 'session=ok',
+  }
+  const legacyReq = { method: 'GET', url: '/', headers: { host: 'virt.tail.ts.net:8443' } }
+  assert.strictEqual(
+    plugin.tokenlessIndexRewrite(undefined, legacy, legacyReq, 'https'),
+    '/?token=sekret',
+    'the legacy authenticatedUrl seam still supplies the token',
+  )
+  assert.strictEqual(
+    plugin.tokenlessIndexRewrite(undefined, legacy, { ...legacyReq, headers: { ...legacyReq.headers, cookie: 'session=ok' } }, 'https'),
+    undefined,
+    'the legacy authorizeIndex probe still skips a live session',
+  )
 }
 
 // --- Tokenless rewrite at the HTTPS listener ---
-// The HTTPS listener rewrites before Connection sees the request, so it needs
-// the same authenticated-load check as the loopback route. Rewriting a
-// cookie-bearing load there would keep handing Connection a token, and its
-// 303 `./` would send the browser back through an endless redirect chain.
+// The HTTPS listener rewrites before the loopback webserver sees the request,
+// so it needs the same authenticated-load check as the loopback middleware.
+// Rewriting a cookie-bearing load there would keep handing the token provider a
+// token, and its 303 `./` would send the browser back through an endless
+// redirect chain.
 {
   const savedInternals = {
     startForwarders: plugin.internals.startForwarders,
@@ -1190,28 +1251,23 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
     return { bound: [], failures: [], close() {} }
   }
   plugin.internals.probeUrl = async () => true
-  const connectionRuns: ((ctx: unknown) => void)[] = []
+  const connection = {
+    authentication: {
+      authenticate(req: { headers: Record<string, string | string[] | undefined> }) {
+        return req.headers.cookie === 'session=ok' ? { peer: { id: 'browser' } } : { rejection: 401 }
+      },
+    },
+  }
   const listener = plugin.serveTailnet({
-    inject(_services: string[], run: (ctx: unknown) => void) {
-      connectionRuns.push(run)
-      return () => {}
+    webServer: {},
+    get(service: string) { return service === 'connection' ? connection : undefined },
+    emit(_thisArg: unknown, event: string, ...args: unknown[]) {
+      if (event !== 'webserver/entry-url') throw new Error(`unexpected event ${event}`)
+      const url = new URL(args[0] as string)
+      url.searchParams.set('token', 'sekret')
+      ;(args[1] as { label?: string, url: string, open?: boolean }[]).push({ label: 'dsh web', url: url.href, open: true })
     },
   }, { addresses: ['127.0.0.1'], fqdn: 'virt.tail316328.ts.net', port: 3080, securePort: 8443 })
-  connectionRuns[0]({
-    connection: {
-      authenticatedUrl: (base: string) => `${base}?token=sekret`,
-      admit(req: { headers: Record<string, string | string[] | undefined> }) {
-        if (req.headers['sec-fetch-site'] === 'cross-site') return { rejection: 403 }
-        return req.headers.cookie === 'session=ok' ? { peer: {} } : { rejection: 401 }
-      },
-      authorizeIndex(req: { url?: string, headers: Record<string, string | string[] | undefined> }, res: import('node:http').ServerResponse) {
-        if (req.headers.cookie === 'session=ok') return true
-        res.writeHead(401)
-        res.end()
-        return false
-      },
-    },
-  })
   await startedPromise
   const rewrite = tlsOptions[0]?.rewriteUrl
   assert(typeof rewrite === 'function', 'the ts.net HTTPS listener installs the tokenless rewrite')

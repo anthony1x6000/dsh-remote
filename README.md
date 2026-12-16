@@ -40,9 +40,9 @@ dsh web
 DSH still binds its loopback listener. The bundle then tests every tailnet URL it could offer with a real request and prints only the ones that actually reach DSH, so the URL you copy works right now:
 
 ```
-dsh web: http://127.0.0.1:3080?token=...
+dsh web: http://127.0.0.1:3080/?token=...
 dsh-remote: open: https://machine.tail-scale.ts.net:3080
-dsh-remote: also: https://100.x.y.z:8443?token=...
+dsh-remote: also: https://100.x.y.z:8443/?token=...
 ```
 
 An `https://` URL on the machine's `*.ts.net` name needs **no token**: arriving over HTTPS on that name already proves the browser came through the tailnet (trusted certificate, or `tailscale serve` in front), so the first page load exchanges an internally-supplied token for the usual session cookie and later visits just work. IP URLs and plain-HTTP URLs keep their `?token=…`. Set `DSH_REMOTE_TOKENLESS_TSNET=off` to put the token back on every URL.
@@ -132,7 +132,7 @@ DSH's loopback listener, so DSH's own configuration is untouched.
    per-boot Tailscale sign-in when the node prints its URL, and then:
 
    ```
-   dsh-remote (portable): http://my-dsh-host:3080?token=...
+   dsh-remote (portable): http://my-dsh-host:3080/?token=...
    ```
 
 Open that URL from any tailnet device running PortableTailscale (browsers
@@ -176,7 +176,7 @@ dsh web --patch <path-to>/cordis.patch.yml
 | `lib/index.js` | Host plugin: tailnet TCP forwarders, fence authorities, operator transport global, HTTPS bring-up |
 | `lib/relay.js` | Byte relay shared by the plain and TLS listeners |
 | `lib/tls.js` | Certificate acquisition (`files` → `tailscale cert` → self-signed) and the TLS listener |
-| `selfcheck.ts` | Verification test for the manifest, patch, injection table, and forwarder relay |
+| `selfcheck.ts` | Verification test for the manifest, patch, announcements, tokenless rewrite, and listeners |
 
 ## Verification
 
