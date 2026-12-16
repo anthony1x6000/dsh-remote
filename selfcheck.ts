@@ -322,7 +322,7 @@ function fakeContext(
   plugin.internals.probeUrl = async () => true
   const indexListeners: ((table: unknown[]) => void)[] = []
   const requestListeners: {
-    run: (request: RequestFacts, next: () => Promise<void>) => Promise<void>
+    run: (request: RequestFacts, response: unknown, next: () => Promise<void>) => Promise<void> | void
     options?: { prepend?: boolean }
   }[] = []
   const provided = new Map<string, unknown>()
@@ -345,7 +345,7 @@ function fakeContext(
     },
     on(event: string, listener: (...args: any[]) => void, listenerOptions?: { prepend?: boolean }) {
       if (event === 'webserver/request') {
-        requestListeners.push({ run: listener as (request: RequestFacts, next: () => Promise<void>) => Promise<void>, options: listenerOptions })
+        requestListeners.push({ run: listener as (request: RequestFacts, response: unknown, next: () => Promise<void>) => Promise<void> | void, options: listenerOptions })
       } else if (event === 'webserver/index-inject') {
         indexListeners.push(listener as (table: unknown[]) => void)
       }
@@ -1121,7 +1121,7 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
   })
   const run = async (req: RequestFacts) => {
     let nextUrl: string | undefined
-    await rewrite(req, async () => { nextUrl = req.url })
+    await rewrite(req, undefined, async () => { nextUrl = req.url })
     return nextUrl
   }
 
