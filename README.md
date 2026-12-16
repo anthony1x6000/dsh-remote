@@ -1,6 +1,6 @@
 # dsh-tailnet
 
-[![ci](https://github.com/anthony1x6000/dsh-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/anthony1x6000/dsh-remote/actions/workflows/ci.yml)
+[![ci](https://github.com/anthony1x6000/dsh-tailnet/actions/workflows/ci.yml/badge.svg)](https://github.com/anthony1x6000/dsh-tailnet/actions/workflows/ci.yml)
 
 Serve [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh web`) over [Tailscale](https://tailscale.com), so your tailnet can reach the GUI — with model and API-key editing intact.
 
@@ -8,10 +8,10 @@ Serve [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh 
 
 Install the bundle into your `web` profile (pnpm only — no profile hand-editing). It must be a profile whose bundles include the `connection` and `webserver` rows (i.e. `web`): on a base-only profile the install fails loud.
 
-The package is named **dsh-tailnet**. It was renamed from `dsh-remote` so it can be installed beside the SSH remote-workspaces plugin whose upstream package is also `dsh-remote` ([anthony1x6000/dsh-remote-sub](https://github.com/anthony1x6000/dsh-remote-sub)). The repository URL, the `DSH_REMOTE_*` environment variables, and the `~/.dsh/dsh-remote/tls` certificate directory keep their old names.
+The package is named **dsh-tailnet**. It was renamed from `dsh-remote` so it can be installed beside the SSH remote-workspaces plugin whose upstream package is also `dsh-remote` ([anthony1x6000/dsh-remote-sub](https://github.com/anthony1x6000/dsh-remote-sub)). The repository was renamed to [anthony1x6000/dsh-tailnet](https://github.com/anthony1x6000/dsh-tailnet) too (GitHub redirects the old `dsh-remote` URL); the `DSH_REMOTE_*` environment variables and the `~/.dsh/dsh-remote/tls` certificate directory keep their old names.
 
 ```sh
-dsh plugin --profile web add "github:anthony1x6000/dsh-remote#main"
+dsh plugin --profile web add "github:anthony1x6000/dsh-tailnet#main"
 ```
 
 Verify the layer without booting:
@@ -29,7 +29,7 @@ dsh plugin --profile web update dsh-tailnet        # re-resolves #main
 test -f ~/.dsh/profiles/web/node_modules/dsh-tailnet/lib/announce.js && echo current
 ```
 
-Pin `github:anthony1x6000/dsh-remote#<commit>` instead when you want a fixed version rather than the branch head.
+Pin `github:anthony1x6000/dsh-tailnet#<commit>` instead when you want a fixed version rather than the branch head.
 
 To uninstall: `dsh plugin --profile web remove dsh-tailnet` (then restart). Note `remove` prunes the bundle layer but never touches your own patch file.
 
