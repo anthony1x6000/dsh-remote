@@ -304,6 +304,7 @@ function fakeContext(
   forwards: { bound?: { address: string, port: number }[], failures?: { address: string, error: Error }[] } = {},
   options: {
     connection?: unknown
+    authentication?: unknown
     loader?: { await(): Promise<unknown> }
     token?: string
   } = {},
@@ -358,6 +359,7 @@ function fakeContext(
     },
     get(service: string) {
       if (service === 'connection') return connection
+      if (service === 'connection.authentication') return options.authentication ?? (connection as { authentication?: unknown } | undefined)?.authentication
       if (service === 'loader') return options.loader === undefined ? undefined : { await: () => options.loader!.await() }
       return undefined
     },
@@ -1090,15 +1092,22 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
 // load, so the host authentication plugin mints the session cookie. Every
 // other load is untouched, and a cookie-valid load is not re-tokenized.
 {
-  const sessionConnection = {
-    authentication: {
-      authenticate(request: { headers: Record<string, string | string[] | undefined> }) {
-        return request.headers.cookie === 'session=ok' ? { peer: { id: 'browser' } } : { rejection: 401 }
-      },
+  // Reading `connection.authentication` off the Connection proxy throws unless
+  // the plugin declared that nested service in its inject list; the registry
+  // itself is reachable through `ctx.get('connection.authentication')`.
+  const authentication = {
+    authenticate(request: { headers: Record<string, string | string[] | undefined> }) {
+      return request.headers.cookie === 'session=ok' ? { peer: { id: 'browser' } } : { rejection: 401 }
     },
   }
+  const sessionConnection = {
+    get authentication(): never {
+      throw new Error('connection.authentication requires an inject declaration')
+    },
+  }
+  const sessionServices = { connection: sessionConnection, authentication }
   const savedFqdn = plugin.internals.tailscaleFqdn
-  const routed = fakeContext(['100.64.0.13'], {}, { connection: sessionConnection })
+  const routed = fakeContext(['100.64.0.13'], {}, sessionServices)
   plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
   try {
     plugin.apply(routed.ctx as never)
@@ -1185,7 +1194,7 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
 
   const savedTokenless = process.env.DSH_REMOTE_TOKENLESS_TSNET
   process.env.DSH_REMOTE_TOKENLESS_TSNET = 'off'
-  const optedOut = fakeContext(['100.64.0.13'], {}, { connection: sessionConnection })
+  const optedOut = fakeContext(['100.64.0.13'], {}, sessionServices)
   plugin.internals.tailscaleFqdn = () => 'virt.tail316328.ts.net'
   try {
     plugin.apply(optedOut.ctx as never)
@@ -1197,7 +1206,7 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
   assert.deepStrictEqual(optedOut.routes, [], 'the opt-out claims no index route')
   assert.deepStrictEqual(optedOut.requestListeners, [], 'the opt-out installs no tokenless rewrite')
 
-  const nonTs = fakeContext(['100.64.0.13'], {}, { connection: sessionConnection })
+  const nonTs = fakeContext(['100.64.0.13'], {}, sessionServices)
   plugin.internals.tailscaleFqdn = () => 'virt.example.com'
   try {
     plugin.apply(nonTs.ctx as never)
@@ -1265,16 +1274,23 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
     return { bound: [], failures: [], close() {} }
   }
   plugin.internals.probeUrl = async () => true
+  const authentication = {
+    authenticate(req: { headers: Record<string, string | string[] | undefined> }) {
+      return req.headers.cookie === 'session=ok' ? { peer: { id: 'browser' } } : { rejection: 401 }
+    },
+  }
   const connection = {
-    authentication: {
-      authenticate(req: { headers: Record<string, string | string[] | undefined> }) {
-        return req.headers.cookie === 'session=ok' ? { peer: { id: 'browser' } } : { rejection: 401 }
-      },
+    get authentication(): never {
+      throw new Error('connection.authentication requires an inject declaration')
     },
   }
   const listenerCtx = {
     webServer: {},
-    get(service: string) { return service === 'connection' ? connection : undefined },
+    get(service: string) {
+      if (service === 'connection') return connection
+      if (service === 'connection.authentication') return authentication
+      return undefined
+    },
     emit(_thisArg: unknown, event: string, ...args: unknown[]) {
       if (event !== 'webserver/entry-url') throw new Error(`unexpected event ${event}`)
       const url = new URL(args[0] as string)
