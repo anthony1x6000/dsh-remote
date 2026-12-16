@@ -1,17 +1,17 @@
 #!/bin/bash
-# Portable-bridge end-to-end test: dsh web + dsh-remote + two PortableTailscale
+# Portable-bridge end-to-end test: dsh web + dsh-tailnet + two PortableTailscale
 # roles against a loopback fake control server, no secrets anywhere.
 #
 # Topology (all on one runner):
 #
 #   harness (fake control + DERP + peer) --- portable node "dsh-e2e" (spawned
-#   by dsh-remote) --- [tailnet] --- client portable node (PAC proxy on
+#   by dsh-tailnet) --- [tailnet] --- client portable node (PAC proxy on
 #   127.0.0.1:41112) --- curl
 #
-#   dsh web binds 127.0.0.1:3080; dsh-remote's portable mode bridges the
+#   dsh web binds 127.0.0.1:3080; dsh-tailnet's portable mode bridges the
 #   dsh-e2e node's tailnet port 3080 onto it. Success is curl, through the
 #   client node's proxy, loading the authenticated GUI URL printed by
-#   dsh-remote.
+#   dsh-tailnet.
 #
 # Environment: PT_DIR (PortableTailscale checkout), DSH (dsh CLI path).
 
@@ -71,14 +71,14 @@ export TS_AUTHKEY=e2e-key
 
 GUI_URL=""
 for _ in $(seq 1 120); do
-  # The webserver's own loopback URL proves the GUI booted; the dsh-remote
+  # The webserver's own loopback URL proves the GUI booted; the dsh-tailnet
   # line then proves the plugin spawned the bridge and the node connected.
   grep -q '127.0.0.1:3080' "$WORK/dsh.out" 2>/dev/null && WEB_UP=1 || WEB_UP=""
-  GUI_URL=$(sed -n 's/^dsh-remote (portable): //p' "$WORK/dsh.out" | head -n 1)
+  GUI_URL=$(sed -n 's/^dsh-tailnet (portable): //p' "$WORK/dsh.out" | head -n 1)
   [ -n "$GUI_URL" ] && break
   sleep 1
 done
-[ -n "$GUI_URL" ] || { [ -n "${WEB_UP:-}" ] && fail "the web GUI booted but dsh-remote never printed the portable URL" || fail "the web GUI never booted"; }
+[ -n "$GUI_URL" ] || { [ -n "${WEB_UP:-}" ] && fail "the web GUI booted but dsh-tailnet never printed the portable URL" || fail "the web GUI never booted"; }
 echo "   gui url: $GUI_URL"
 
 echo "== start the client-side node with the PAC proxy"

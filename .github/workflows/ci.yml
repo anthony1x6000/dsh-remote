@@ -40,7 +40,7 @@ jobs:
       # Each forwarded tailnet authority must reach the /api fence.
       - run: "$DSH --profile ci-remote --dump-config | grep -A 10 'id: connection' | grep 'remoteBind.authorities'"
       # The inserted host row provides those authorities and unlocks remote editing.
-      - run: "$DSH --profile ci-remote --dump-config | grep -A 2 'id: remote-operator' | grep 'dsh-remote'"
+      - run: "$DSH --profile ci-remote --dump-config | grep -A 2 'id: remote-operator' | grep 'dsh-tailnet'"
       # Tarball installs only see `files`-whitelisted content: prove the
       # published payload mounts the layer on its own.
       - run: pnpm pack --pack-destination /tmp/remote-pkg
@@ -53,11 +53,11 @@ jobs:
       - run: $DSH plugin --profile ci-remote-pack add /tmp/remote-pkg/*.tgz
       - run: "! $DSH --profile ci-remote-pack --dump-config | grep -A 8 'id: webserver' | grep '0.0.0.0'"
       - run: "$DSH --profile ci-remote-pack --dump-config | grep -A 10 'id: connection' | grep 'remoteBind.authorities'"
-      - run: "$DSH --profile ci-remote-pack --dump-config | grep -A 2 'id: remote-operator' | grep 'dsh-remote'"
+      - run: "$DSH --profile ci-remote-pack --dump-config | grep -A 2 'id: remote-operator' | grep 'dsh-tailnet'"
 
   # The portable bridge, end to end against a real `dsh web`: no Tailscale
   # installation, no admin, no secrets. A loopback fake tailnet world stands
-  # in for control, dsh-remote spawns the server-side node itself, and curl
+  # in for control, dsh-tailnet spawns the server-side node itself, and curl
   # through a second node's proxy must load the authenticated GUI URL and get
   # past the /api Host fence. See ci/portable-e2e.sh.
   portable-e2e:
