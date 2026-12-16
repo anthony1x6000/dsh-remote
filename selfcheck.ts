@@ -1241,13 +1241,27 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
   }
   let started: (() => void) | undefined
   const startedPromise = new Promise<void>((resolve) => { started = resolve })
+  let nonTsStarted: (() => void) | undefined
+  const nonTsStartedPromise = new Promise<void>((resolve) => { nonTsStarted = resolve })
+  // Pending fire-and-forget listeners from the apply cases above finish on the
+  // same event loop. Give these direct listeners their own ports so their calls
+  // cannot be mistaken for them as they unwind.
+  const listenerSecurePort = 9443
+  const nonTsSecurePort = 9444
   const tlsOptions: TlsOptions[] = []
+  const nonTsTlsOptions: TlsOptions[] = []
   plugin.internals.startForwarders = async () => ({ bound: [], failures: [], close() {} })
   plugin.internals.incumbentServesHttps = async () => false
   plugin.internals.ensureCertificate = () => ({ cert: 'CERT', key: 'KEY', source: 'self-signed', certFile: '/tmp/c.pem', keyFile: '/tmp/k.pem' })
   plugin.internals.startTlsServers = async (options) => {
-    tlsOptions.push(options)
-    started?.()
+    if (options.port === listenerSecurePort) {
+      tlsOptions.push(options)
+      started?.()
+    }
+    if (options.port === nonTsSecurePort) {
+      nonTsTlsOptions.push(options)
+      nonTsStarted?.()
+    }
     return { bound: [], failures: [], close() {} }
   }
   plugin.internals.probeUrl = async () => true
@@ -1258,7 +1272,7 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
       },
     },
   }
-  const listener = plugin.serveTailnet({
+  const listenerCtx = {
     webServer: {},
     get(service: string) { return service === 'connection' ? connection : undefined },
     emit(_thisArg: unknown, event: string, ...args: unknown[]) {
@@ -1267,7 +1281,8 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
       url.searchParams.set('token', 'sekret')
       ;(args[1] as { label?: string, url: string, open?: boolean }[]).push({ label: 'dsh web', url: url.href, open: true })
     },
-  }, { addresses: ['127.0.0.1'], fqdn: 'virt.tail316328.ts.net', port: 3080, securePort: 8443 })
+  }
+  const listener = plugin.serveTailnet(listenerCtx, { addresses: ['127.0.0.1'], fqdn: 'virt.tail316328.ts.net', port: 3080, securePort: listenerSecurePort })
   await startedPromise
   const rewrite = tlsOptions[0]?.rewriteUrl
   assert(typeof rewrite === 'function', 'the ts.net HTTPS listener installs the tokenless rewrite')
@@ -1298,5 +1313,17 @@ assert.deepStrictEqual(fenceCalls.slice(frontedFenceCalls).map((call) => call.po
     )
   }
   listener()
+
+  // The direct listener applies the same ts.net scope as the loopback
+  // middleware: a non-ts.net fqdn gets no tokenless rewrite.
+  const nonTsListener = plugin.serveTailnet(listenerCtx, {
+    addresses: ['127.0.0.1'],
+    fqdn: 'virt.example.com',
+    port: 3080,
+    securePort: nonTsSecurePort,
+  })
+  await nonTsStartedPromise
+  assert.strictEqual(nonTsTlsOptions[0]?.rewriteUrl, undefined, 'a non-ts.net HTTPS listener installs no tokenless rewrite')
+  nonTsListener()
   Object.assign(plugin.internals, savedInternals)
 }
