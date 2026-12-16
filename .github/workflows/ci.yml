@@ -29,7 +29,7 @@ jobs:
           node-version: 24
       # Hermetic CLI install (no global bin PATH involved); native builds
       # below are the exact set pnpm gates, approved explicitly.
-      - run: mkdir -p /tmp/dsh-cli && cd /tmp/dsh-cli && pnpm init -y > /dev/null && pnpm add @deepseek-ai/dsh@0.2.1-rc.2 --allow-build @google/genai --allow-build @deepseek-ai/dsh-subprocess-local --allow-build koffi --allow-build node-pty --allow-build protobufjs
+      - run: mkdir -p /tmp/dsh-cli && cd /tmp/dsh-cli && pnpm init -y > /dev/null && pnpm add @deepseek-ai/dsh@0.3.0-rc.2 --allow-build @google/genai --allow-build @deepseek-ai/dsh-subprocess-local --allow-build koffi --allow-build node-pty --allow-build protobufjs
       # The bundle patches the connection row, so the profile must be one whose
       # bundles include it — initialize from the web template first.
       - run: $DSH --profile ci-remote --from-default-profile web --dump-config > /dev/null
@@ -81,7 +81,7 @@ jobs:
         with:
           node-version: 24
       # Same hermetic CLI install as the install job: the e2e runs a real dsh.
-      - run: mkdir -p /tmp/dsh-cli && cd /tmp/dsh-cli && pnpm init -y > /dev/null && pnpm add @deepseek-ai/dsh@0.2.1-rc.2 --allow-build @google/genai --allow-build @deepseek-ai/dsh-subprocess-local --allow-build koffi --allow-build node-pty --allow-build protobufjs
+      - run: mkdir -p /tmp/dsh-cli && cd /tmp/dsh-cli && pnpm init -y > /dev/null && pnpm add @deepseek-ai/dsh@0.3.0-rc.2 --allow-build @google/genai --allow-build @deepseek-ai/dsh-subprocess-local --allow-build koffi --allow-build node-pty --allow-build protobufjs
       - run: $DSH --profile portable-e2e --from-default-profile web --dump-config > /dev/null
       - run: $DSH plugin --profile portable-e2e add .
       - run: chmod +x ci/portable-e2e.sh && PT_DIR="$GITHUB_WORKSPACE/portabletailscale" ./ci/portable-e2e.sh
